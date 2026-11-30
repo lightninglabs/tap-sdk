@@ -548,8 +548,9 @@ func TestUnmarshalAssetTransferGroupKey(t *testing.T) {
 				Outpoint: zeroGenesisPoint,
 				Value:    330,
 			},
-			GroupKey:  testPubKey,
-			AssetType: taprpc.AssetType_NORMAL,
+			GroupKey:         testPubKey,
+			AssetType:        taprpc.AssetType_NORMAL,
+			ScriptKeyIsLocal: true,
 		}},
 	}
 
@@ -557,6 +558,7 @@ func TestUnmarshalAssetTransferGroupKey(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, transfer.Inputs, 1)
 	require.Len(t, transfer.Outputs, 1)
+	require.True(t, transfer.Outputs[0].ScriptKeyIsLocal)
 
 	require.NotNil(t, transfer.Inputs[0].GroupKey)
 	require.Equal(t, testPubKey, transfer.Inputs[0].GroupKey[:])

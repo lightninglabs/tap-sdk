@@ -470,9 +470,10 @@ func unmarshalAssetTransfer(rpcTransfer *taprpc.AssetTransfer) (
 		}
 
 		output := tapsdk.TransferOutput{
-			Amount:    out.Amount,
-			AssetType: assetType,
-			ProofBlob: out.NewProofBlob,
+			Amount:           out.Amount,
+			AssetType:        assetType,
+			ProofBlob:        out.NewProofBlob,
+			ScriptKeyIsLocal: out.ScriptKeyIsLocal,
 		}
 
 		if len(out.AssetId) > 0 {

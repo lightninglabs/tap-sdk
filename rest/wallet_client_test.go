@@ -440,12 +440,14 @@ func TestUnmarshalAssetTransferGroupKey(t *testing.T) {
 				Outpoint: restZeroOutpoint,
 				Value:    "330",
 			},
-			GroupKey: pubKeyHex,
+			GroupKey:         pubKeyHex,
+			ScriptKeyIsLocal: true,
 		}},
 	})
 	require.NoError(t, err)
 	require.Len(t, transfer.Inputs, 1)
 	require.Len(t, transfer.Outputs, 1)
+	require.True(t, transfer.Outputs[0].ScriptKeyIsLocal)
 
 	require.NotNil(t, transfer.Inputs[0].GroupKey)
 	require.Equal(t, restTestPubKey, transfer.Inputs[0].GroupKey[:])

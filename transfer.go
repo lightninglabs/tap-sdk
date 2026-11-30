@@ -111,6 +111,10 @@ type TransferOutput struct {
 	// a group, or nil otherwise. For collectibles, the high-level AssetRef
 	// remains the IssuanceID even when GroupKey is set.
 	GroupKey *PubKey
+
+	// ScriptKeyIsLocal is set when the wallet holds the script key of the
+	// output: the change of a send, or a send to the wallet itself.
+	ScriptKeyIsLocal bool
 }
 
 // TransferInput represents a single input in a transfer.

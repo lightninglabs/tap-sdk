@@ -223,6 +223,19 @@ func TestSendAsset(t *testing.T) {
 		t, []uint32{tapsend.SendConfTarget}, anchorWallet.confTargets,
 	)
 
+	// The recipient's output holds the units sent, and the change is the
+	// wallet's own.
+	var sent, kept uint64
+	for _, out := range transfer.Outputs {
+		if out.ScriptKeyIsLocal {
+			kept += out.Amount
+		} else {
+			sent += out.Amount
+		}
+	}
+	require.EqualValues(t, 300, sent)
+	require.EqualValues(t, receivedUnits-300, kept)
+
 	// The anchor transaction spends the coin, so its lease stays.
 	leased, released := anchorWallet.leases()
 	require.Equal(
