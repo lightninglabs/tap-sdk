@@ -17,6 +17,8 @@
 // addresses: it selects the outputs to spend, and once the caller-funded
 // anchor transaction confirms it stores the proofs in the universe of the
 // recipient's courier and announces the transfer in the recipient's mailbox.
-// Minting, universe queries, SendAsset and event streams return
+// A SendConfig with a Wallet also pays addresses in one SendAsset call, for
+// which the host wallet funds and signs the Bitcoin side of the anchor
+// transaction. Minting, universe queries and event streams return
 // codes.Unimplemented.
 package embedded
