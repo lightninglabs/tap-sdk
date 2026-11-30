@@ -30,8 +30,8 @@ const (
 	anchorDustFloor = 330
 )
 
-// errNoAnchorWallet is returned by SendAsset of a client whose host set no
-// AnchorWallet.
+// errNoAnchorWallet is returned by SendAsset and EstimateSend of a client
+// whose host set no AnchorWallet.
 var errNoAnchorWallet = status.Error(codes.Unimplemented, "embedded: "+
 	"sending needs a SendConfig with a Wallet")
 
@@ -71,6 +71,19 @@ type AnchorWallet interface {
 	// ReleaseAnchor releases the inputs FundAnchor added to a transaction
 	// that is not published.
 	ReleaseAnchor(ctx context.Context, packet *psbt.Packet) error
+}
+
+// SendEstimate is what a send costs the wallet in Bitcoin.
+type SendEstimate struct {
+	// FeeRate is the fee rate of the anchor transaction.
+	FeeRate tapsdk.FeeRate
+
+	// ChainFee is the fee of the anchor transaction in satoshis.
+	ChainFee int64
+
+	// RecipientAnchorValue is the satoshis that the anchor outputs of the
+	// recipients hold. The sender pays them in addition to the fee.
+	RecipientAnchorValue int64
 }
 
 // SendAsset pays Taproot Asset addresses in one call, as tapd does. The
@@ -147,7 +160,41 @@ func (c *Client) SendAsset(ctx context.Context,
 	return transfers[0], nil
 }
 
-// assetSend is a send of SendAsset.
+// EstimateSend prepares a send as SendAsset does, up to the funded anchor
+// transaction, and reports its cost. It then releases the inputs of the host
+// wallet, and records no transfer and publishes nothing. Like a send, it
+// derives and stores the keys of the change and has the Signer sign the
+// virtual transactions, so a host estimates once a user chose an amount, not
+// on every edit. SendAsset funds the transaction again, so its fee differs
+// when the host wallet selects other inputs. An error of the host wallet,
+// such as too few funds, is returned wrapped.
+func (c *Client) EstimateSend(ctx context.Context,
+	req *tapsdk.SendAssetRequest) (*SendEstimate, error) {
+
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+
+	s, err := c.newAssetSend(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	defer c.release(ctx, s)
+
+	if _, err := s.builder.Fund(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := s.builder.Sign(ctx); err != nil {
+		return nil, err
+	}
+	committed, err := s.builder.Commit(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return estimateSend(committed, s.feeRate)
+}
+
+// assetSend is a send of SendAsset or EstimateSend.
 type assetSend struct {
 	wallet  AnchorWallet
 	feeRate tapsdk.FeeRate
@@ -449,4 +496,53 @@ func (c *Client) release(ctx context.Context, s *assetSend) {
 		c.engine.log.Errorf("Releasing the inputs of anchor "+
 			"transaction %v: %v", s.funded.UnsignedTx.TxHash(), err)
 	}
+}
+
+// estimateSend reports the cost of a committed send.
+func estimateSend(committed *tapsdk.CommittedTransfer,
+	feeRate tapsdk.FeeRate) (*SendEstimate, error) {
+
+	pkt, err := psbt.NewFromRawBytes(
+		bytes.NewReader(committed.AnchorPsbt), false,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("decode anchor transaction: %w", err)
+	}
+	fee, err := pkt.GetTxFee()
+	if err != nil {
+		return nil, fmt.Errorf("anchor transaction fee: %w", err)
+	}
+	packets, err := decodeVirtualPackets(committed.VirtualPsbts)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		paid      = make(map[uint32]struct{})
+		recipient int64
+	)
+	for _, vPkt := range packets {
+		for _, vOut := range vPkt.Outputs {
+			idx := vOut.AnchorOutputIndex
+			if vOut.Address == nil {
+				continue
+			}
+			if _, ok := paid[idx]; ok {
+				continue
+			}
+			if int(idx) >= len(pkt.UnsignedTx.TxOut) {
+				return nil, fmt.Errorf("anchor output %d is "+
+					"missing", idx)
+			}
+
+			paid[idx] = struct{}{}
+			recipient += pkt.UnsignedTx.TxOut[idx].Value
+		}
+	}
+
+	return &SendEstimate{
+		FeeRate:              feeRate,
+		ChainFee:             int64(fee),
+		RecipientAnchorValue: recipient,
+	}, nil
 }

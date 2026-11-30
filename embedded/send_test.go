@@ -240,6 +240,44 @@ func TestSendAsset(t *testing.T) {
 	require.EqualValues(t, receivedUnits-300, sender.ownedUnits())
 }
 
+// TestEstimateSend reports the fee of a send and the value of the recipient's
+// anchor output, records and publishes nothing, and releases the coin of the
+// host wallet. A send at the same fee rate then pays that fee.
+func TestEstimateSend(t *testing.T) {
+	sender, recipient, anchorWallet := newWalletSendHarness(t, 0x41)
+	ctx := t.Context()
+
+	_, addr := recipient.newReceivingAddress(sender, "estimate", nil)
+	feeRate, err := tapsdk.NewFeeRateSatPerVByte(5)
+	require.NoError(t, err)
+	req := sendRequest(addr.Encoded, 300, feeRate)
+
+	estimate, err := sender.client.EstimateSend(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, &SendEstimate{
+		FeeRate:              feeRate,
+		ChainFee:             5*testAnchorVSize + 288,
+		RecipientAnchorValue: int64(tapsend.DummyAmtSats),
+	}, estimate)
+	require.Empty(t, anchorWallet.confTargets)
+
+	leased, released := anchorWallet.leases()
+	require.Empty(t, leased)
+	require.Equal(
+		t, []wire.OutPoint{anchorWallet.coins[0].outpoint}, released,
+	)
+	transfers, err := sender.store.ListTransfers(ctx, nil)
+	require.NoError(t, err)
+	require.Empty(t, transfers)
+	sender.chain.mu.Lock()
+	require.Empty(t, sender.chain.mempool)
+	sender.chain.mu.Unlock()
+
+	transfer, err := sender.client.SendAsset(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, estimate.ChainFee, transfer.AnchorTxChainFees)
+}
+
 // TestSendAssetReleases releases the coin of the host wallet when a send fails
 // before the engine records it. A send whose broadcast fails after the engine
 // recorded it returns the recorded transfer and keeps the coin leased.
@@ -315,8 +353,8 @@ func TestSendAssetReleases(t *testing.T) {
 	require.Len(t, released, 1)
 }
 
-// TestSendAssetNeedsWallet refuses SendAsset when the host set no
-// AnchorWallet.
+// TestSendAssetNeedsWallet refuses SendAsset and EstimateSend when the host
+// set no AnchorWallet.
 func TestSendAssetNeedsWallet(t *testing.T) {
 	sender, recipient := newSendHarness(t)
 	ctx := t.Context()
@@ -325,6 +363,8 @@ func TestSendAssetNeedsWallet(t *testing.T) {
 	req := sendRequest(addr.Encoded, 300, tapsdk.FeeRate{})
 
 	_, err := sender.client.SendAsset(ctx, req)
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+	_, err = sender.client.EstimateSend(ctx, req)
 	require.Equal(t, codes.Unimplemented, status.Code(err))
 }
 

@@ -30,7 +30,7 @@ type Client struct {
 	// nil when the host set none.
 	anchorWallet AnchorWallet
 
-	// sendMu runs one SendAsset at a time.
+	// sendMu runs one SendAsset or EstimateSend at a time.
 	sendMu sync.Mutex
 
 	// rpcTimeout bounds a call the client answers without the gRPC
