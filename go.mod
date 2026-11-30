@@ -16,6 +16,7 @@ require (
 	github.com/lightninglabs/taproot-assets v0.7.1-0.20261124144251-84ab2642333d
 	github.com/lightninglabs/taproot-assets/taprpc v1.1.1-0.20261124144251-84ab2642333d
 	github.com/lightningnetwork/lnd v0.21.0-beta.rc2.0.20260903094101-d66a7c137d32
+	github.com/lightningnetwork/lnd/fn/v2 v2.0.9
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/sync v0.22.0
 	google.golang.org/grpc v1.83.2
@@ -104,7 +105,6 @@ require (
 	github.com/lightninglabs/neutrino/cache v1.1.4 // indirect
 	github.com/lightningnetwork/lightning-onion v1.4.0 // indirect
 	github.com/lightningnetwork/lnd/clock v1.1.1 // indirect
-	github.com/lightningnetwork/lnd/fn/v2 v2.0.9 // indirect
 	github.com/lightningnetwork/lnd/healthcheck v1.2.6 // indirect
 	github.com/lightningnetwork/lnd/kvdb v1.5.1 // indirect
 	github.com/lightningnetwork/lnd/queue v1.2.0 // indirect

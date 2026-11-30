@@ -13,6 +13,7 @@ import (
 	"github.com/lightninglabs/taproot-assets/address"
 	"github.com/lightninglabs/taproot-assets/asset"
 	"github.com/lightninglabs/taproot-assets/proof"
+	lfn "github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/keychain"
 )
 
@@ -23,6 +24,11 @@ const maxStagedProofs = 4096
 // engine holds the state shared by the embedded services.
 type engine struct {
 	params address.ChainParams
+
+	// activationHeight is the height from which proofs must meet the
+	// transition proof activation rules.
+	activationHeight lfn.Option[uint32]
+
 	store  Store
 	keys   KeyRing
 	signer Signer
@@ -71,22 +77,28 @@ func newEngine(cfg *Config) (*engine, error) {
 		return nil, err
 	}
 
+	activationHeight := proof.NetworkActivationHeight(params.Name)
+	if cfg.ProofActivationHeight != 0 {
+		activationHeight = lfn.Some(cfg.ProofActivationHeight)
+	}
+
 	logger := cfg.Logger
 	if logger == nil {
 		logger = nopLogger{}
 	}
 
 	e := &engine{
-		params:    params,
-		store:     cfg.Store,
-		keys:      cfg.KeyRing,
-		signer:    cfg.Signer,
-		chain:     cfg.Chain,
-		log:       logger,
-		groupKeys: make(map[asset.SerializedKey]struct{}),
-		staged:    make(map[ProofLocator][]byte),
-		tracking:  make(map[chainhash.Hash]context.CancelFunc),
-		quit:      make(chan struct{}),
+		params:           params,
+		activationHeight: activationHeight,
+		store:            cfg.Store,
+		keys:             cfg.KeyRing,
+		signer:           cfg.Signer,
+		chain:            cfg.Chain,
+		log:              logger,
+		groupKeys:        make(map[asset.SerializedKey]struct{}),
+		staged:           make(map[ProofLocator][]byte),
+		tracking:         make(map[chainhash.Hash]context.CancelFunc),
+		quit:             make(chan struct{}),
 	}
 	for _, groupKey := range cfg.GroupKeys {
 		e.groupKeys[asset.SerializedKey(groupKey)] = struct{}{}
@@ -340,7 +352,8 @@ func (e *engine) verifierCtx(ctx context.Context) proof.VerifierCtx {
 		GroupVerifier: func(groupKey *btcec.PublicKey) error {
 			return e.verifyGroupKey(ctx, groupKey)
 		},
-		ChainLookupGen: &chainLookupGen{chain: e.chain},
+		ChainLookupGen:   &chainLookupGen{chain: e.chain},
+		ActivationHeight: e.activationHeight,
 	}
 }
 

@@ -410,6 +410,10 @@ type testHarness struct {
 	// sending enables transfers to addresses on the next restart.
 	sending *SendConfig
 
+	// activationHeight is the proof activation height of the next
+	// restart.
+	activationHeight uint32
+
 	// courier is the proof courier of a wallet with addresses.
 	courier *memCourier
 
@@ -463,6 +467,8 @@ func (h *testHarness) restart() {
 		Chain:   h.chain,
 		Receive: h.addresses,
 		Send:    h.sending,
+
+		ProofActivationHeight: h.activationHeight,
 	})
 	require.NoError(h.t, err)
 	require.NoError(h.t, client.ResumeTransfers(h.t.Context()))

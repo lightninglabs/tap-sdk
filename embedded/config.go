@@ -301,6 +301,11 @@ type Config struct {
 	// added with Client.TrustGroupKey.
 	GroupKeys []tapsdk.PubKey
 
+	// ProofActivationHeight is the block height from which proofs must
+	// meet the transition proof activation rules. Zero selects the height
+	// of the network; regtest and simnet have none.
+	ProofActivationHeight uint32
+
 	// RPCTimeout bounds a single call. Zero selects 30 seconds.
 	RPCTimeout time.Duration
 
