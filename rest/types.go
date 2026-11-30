@@ -98,6 +98,8 @@ type jsonTransferOutput struct {
 	NewProofBlob string          `json:"new_proof_blob"`
 	Anchor       *jsonAnchorInfo `json:"anchor"`
 	GroupKey     string          `json:"group_key"`
+
+	ScriptKeyIsLocal bool `json:"script_key_is_local"`
 }
 
 // jsonTransferInput is the JSON shape of taprpc.TransferInput.

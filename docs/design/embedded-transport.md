@@ -37,14 +37,18 @@ with three more ports:
 Without it the address calls return `codes.Unimplemented`, and the engine
 reads from no courier.
 
-A host that pays Taproot Asset addresses sets `SendConfig`, with one port:
+A host that pays Taproot Asset addresses sets `SendConfig`, with up to two
+ports:
 
 | Port | The engine uses it to |
 |------|------------------------|
 | `CourierDialer` | reach the proof courier the address of a recipient names |
+| `AnchorWallet` | fund and sign the Bitcoin side of `SendAsset` |
 
-Without it the engine refuses to publish a transfer that pays an address,
-and writes to no courier.
+Without `SendConfig` the engine refuses to publish a transfer that pays an
+address, and writes to no courier. Without an `AnchorWallet`, `SendAsset`
+returns `codes.Unimplemented`, and the host funds each transfer through
+`FundTransfer` and the custom-anchor calls.
 
 `Signer` has the shape of lnd's `input.Signer` plus a context, so the engine
 never holds a private key: a host can sign with a local key ring through
@@ -107,11 +111,27 @@ the calls.
   no new table, and the engine resumes it after a restart. The recipient
   names the courier, so the dialer the host supplies decides which hosts the
   wallet contacts.
+- `SendAsset` runs `TxBuilder` against the client itself, so a send in one call
+  takes the steps a host would take. A host wallet funds a transaction from
+  inputs it holds, so the `AnchorWallet` funds the outputs of the anchor
+  template alone. The engine moves the value of its asset anchors, less the fee
+  for their weight, off those outputs first, and puts the anchors ahead of the
+  inputs of the host wallet afterwards. It refuses a host input that is not
+  native SegWit, because its signature would change the ID of the transaction
+  that the proofs commit to. Every embedded host funds a send this way, so the
+  arrangement lives in the engine once.
+- Sends run one at a time, since the engine leases no asset output. A send that
+  fails before the engine records it releases the inputs of the host wallet. A
+  send whose broadcast fails after the engine recorded it returns the recorded
+  transfer and keeps the inputs, because the engine broadcasts it again until it
+  confirms, so a retry never pays twice.
+- `EstimateSend` takes the steps of `SendAsset` up to the funded anchor
+  transaction, reports its fee and the satoshis of the recipients' anchor
+  outputs, and releases the inputs, so a wallet can show the cost before the
+  user confirms.
 
 ## Non-Goals
 
 - Minting, universe serving and syncing, burns, events, RFQ and channels.
-- `SendAsset`, which funds the anchor transaction of an address send in the
-  backend.
 - Funding anchor transactions from an engine-owned Bitcoin wallet.
 - Recovering proofs from a seed. A store backup is the host's concern.

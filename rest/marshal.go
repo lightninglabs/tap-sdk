@@ -514,9 +514,10 @@ func unmarshalAssetTransfer(
 		}
 
 		output := tapsdk.TransferOutput{
-			Amount:    amount,
-			AssetType: assetType,
-			ProofBlob: proofBlob,
+			Amount:           amount,
+			AssetType:        assetType,
+			ProofBlob:        proofBlob,
+			ScriptKeyIsLocal: out.ScriptKeyIsLocal,
 		}
 
 		if out.AssetID != "" {

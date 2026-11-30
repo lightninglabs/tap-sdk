@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -880,11 +881,13 @@ func TestSendWithTxBuilder(t *testing.T) {
 	addr, err := recipient.wallet.NewReceiveAddress(ctx, pair[0].ref)
 	require.NoError(t, err)
 
+	// The funder pays for 300 vB at the builder's fee rate and takes the
+	// rest back as change.
 	funding := newFundingInput(t, 1, 100_000)
 	packet, err := sender.wallet.NewTxBuilder().
 		AddRecipient(addr.Encoded, 300).
-		SetAnchorFunder(func(_ context.Context,
-			template []byte) ([]byte, error) {
+		SetAnchorFunder(func(_ context.Context, template []byte,
+			feeRate tapsdk.FeeRate) ([]byte, error) {
 
 			pkt, err := psbt.NewFromRawBytes(
 				bytes.NewReader(template), false,
@@ -897,6 +900,23 @@ func TestSendWithTxBuilder(t *testing.T) {
 			)
 			pkt.Inputs = append(pkt.Inputs, psbt.PInput{
 				WitnessUtxo: funding.txOut,
+			})
+
+			change := -int64(feeRate.SatPerVByteCeil()) * 300
+			for _, input := range pkt.Inputs {
+				change += input.WitnessUtxo.Value
+			}
+			for _, txOut := range pkt.UnsignedTx.TxOut {
+				change -= txOut.Value
+			}
+			pkt.UnsignedTx.AddTxOut(&wire.TxOut{
+				Value:    change,
+				PkScript: funding.txOut.PkScript,
+			})
+			pkt.Outputs = append(pkt.Outputs, psbt.POutput{
+				TaprootInternalKey: schnorr.SerializePubKey(
+					funding.privKey.PubKey(),
+				),
 			})
 
 			var buf bytes.Buffer
@@ -938,7 +958,9 @@ func TestSendWithTxBuilder(t *testing.T) {
 		),
 	)
 	txid := anchorTx.TxHash()
-	require.Equal(t, "txbuilder-send", sender.transferPayload(txid).transfer.Label)
+	recorded := sender.transferPayload(txid).transfer
+	require.Equal(t, "txbuilder-send", recorded.Label)
+	require.EqualValues(t, 300, recorded.AnchorTxChainFees)
 
 	sender.chain.mine(t)
 	sender.waitDelivered(txid)

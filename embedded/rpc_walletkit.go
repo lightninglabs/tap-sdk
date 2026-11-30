@@ -8,7 +8,10 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/taproot-assets/address"
 	"github.com/lightninglabs/taproot-assets/asset"
 	"github.com/lightninglabs/taproot-assets/fn"
@@ -524,6 +527,14 @@ func (s *walletKitServer) PublishAndLogTransfer(ctx context.Context,
 			"transaction: %w", err)
 	}
 
+	// A recorded transfer spends its inputs and is broadcast until it
+	// confirms, so the engine records only a transaction the network can
+	// take and to which the proofs of its outputs commit.
+	err = verifyAnchorTx(pkt, finalTx, chainFees, allPackets)
+	if err != nil {
+		return nil, invalidTransfer(err)
+	}
+
 	label := req.Label
 	if label == "" {
 		label = fmt.Sprintf("pubandlog-%s", finalTx.TxHash())
@@ -550,6 +561,95 @@ func (s *walletKitServer) PublishAndLogTransfer(ctx context.Context,
 	}
 
 	return &taprpc.SendAssetResponse{Transfer: transfer}, nil
+}
+
+// verifyAnchorTx checks that a final anchor transaction spends each output
+// once and pays values in the money range, that its inputs cover its outputs,
+// that every input's script accepts its witness, and that the proofs of the
+// packets' outputs commit to it. A transaction without a fee is valid: its
+// caller pays with a child transaction.
+func verifyAnchorTx(pkt *psbt.Packet, tx *wire.MsgTx, fee btcutil.Amount,
+	packets []*tappsbt.VPacket) error {
+
+	// A fee from inputs counted twice or from negative outputs looks valid,
+	// so the network's own checks of both come first.
+	spent := make(map[wire.OutPoint]struct{}, len(tx.TxIn))
+	for _, txIn := range tx.TxIn {
+		if _, ok := spent[txIn.PreviousOutPoint]; ok {
+			return fmt.Errorf("anchor transaction spends %v twice",
+				txIn.PreviousOutPoint)
+		}
+		spent[txIn.PreviousOutPoint] = struct{}{}
+	}
+	var total int64
+	for idx, txOut := range tx.TxOut {
+		total += txOut.Value
+		if txOut.Value < 0 || txOut.Value > btcutil.MaxSatoshi ||
+			total > btcutil.MaxSatoshi {
+
+			return fmt.Errorf("anchor output %d pays %d satoshis, "+
+				"outside the money range", idx, txOut.Value)
+		}
+	}
+
+	if fee < 0 {
+		return fmt.Errorf("anchor transaction outputs exceed its "+
+			"inputs by %v", -fee)
+	}
+
+	txid := tx.TxHash()
+	for _, vPkt := range packets {
+		for idx, vOut := range vPkt.Outputs {
+			suffix := vOut.ProofSuffix
+			if suffix == nil || suffix.AnchorTx.TxHash() == txid {
+				continue
+			}
+
+			return fmt.Errorf("proof of output %d commits to "+
+				"anchor transaction %v, not %v", idx,
+				suffix.AnchorTx.TxHash(), txid)
+		}
+	}
+
+	prevOuts := make(map[wire.OutPoint]*wire.TxOut, len(tx.TxIn))
+	for idx, txIn := range tx.TxIn {
+		pIn := pkt.Inputs[idx]
+		switch {
+		case pIn.WitnessUtxo != nil:
+			prevOuts[txIn.PreviousOutPoint] = pIn.WitnessUtxo
+
+		case pIn.NonWitnessUtxo != nil:
+			outIdx := txIn.PreviousOutPoint.Index
+			if int(outIdx) >= len(pIn.NonWitnessUtxo.TxOut) {
+				return fmt.Errorf("anchor input %d spends a "+
+					"missing output", idx)
+			}
+			prevOuts[txIn.PreviousOutPoint] =
+				pIn.NonWitnessUtxo.TxOut[outIdx]
+
+		default:
+			return fmt.Errorf("anchor input %d has no UTXO", idx)
+		}
+	}
+
+	fetcher := txscript.NewMultiPrevOutFetcher(prevOuts)
+	sigHashes := txscript.NewTxSigHashes(tx, fetcher)
+	for idx, txIn := range tx.TxIn {
+		prevOut := prevOuts[txIn.PreviousOutPoint]
+		vm, err := txscript.NewEngine(
+			prevOut.PkScript, tx, idx, txscript.StandardVerifyFlags,
+			nil, sigHashes, prevOut.Value, fetcher,
+		)
+		if err == nil {
+			err = vm.Execute()
+		}
+		if err != nil {
+			return fmt.Errorf("anchor input %d does not verify: "+
+				"%w", idx, err)
+		}
+	}
+
+	return nil
 }
 
 // unmarshalInputProofFiles decodes caller-supplied input proof files and keys

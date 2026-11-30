@@ -272,6 +272,11 @@ type SendConfig struct {
 	// transfer. The recipient chooses that courier, so the dialer decides
 	// which hosts the wallet contacts.
 	Dial CourierDialer
+
+	// Wallet pays for the anchor transactions of SendAsset. Without it
+	// SendAsset returns codes.Unimplemented, and the host funds each
+	// transfer through FundTransfer and the custom-anchor calls.
+	Wallet AnchorWallet
 }
 
 // Config configures the embedded engine.

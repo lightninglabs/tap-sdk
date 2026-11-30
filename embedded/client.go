@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	tapsdk "github.com/lightninglabs/tap-sdk"
@@ -22,7 +23,15 @@ var errNoReceive = errors.New("embedded: receive is not configured")
 type Client struct {
 	*tapgrpc.Client
 
-	engine *engine
+	engine  *engine
+	network tapsdk.Network
+
+	// anchorWallet pays for the anchor transactions of SendAsset. It is
+	// nil when the host set none.
+	anchorWallet AnchorWallet
+
+	// sendMu runs one SendAsset or EstimateSend at a time.
+	sendMu sync.Mutex
 
 	// rpcTimeout bounds a call the client answers without the gRPC
 	// client.
@@ -71,11 +80,17 @@ func NewClient(cfg *Config) (*Client, error) {
 		rpcTimeout = defaultRPCTimeout
 	}
 
-	return &Client{
+	client := &Client{
 		Client:     tapgrpc.NewClientFromConn(conn, rpcTimeout),
 		engine:     e,
+		network:    cfg.Network,
 		rpcTimeout: rpcTimeout,
-	}, nil
+	}
+	if cfg.Send != nil {
+		client.anchorWallet = cfg.Send.Wallet
+	}
+
+	return client, nil
 }
 
 // ResumeTransfers follows the transfers an earlier run left unconfirmed or

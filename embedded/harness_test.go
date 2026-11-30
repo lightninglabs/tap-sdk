@@ -110,6 +110,9 @@ type testChain struct {
 	// publishErr fails PublishTransaction when set.
 	publishErr error
 
+	// onPublish runs at the start of PublishTransaction when set.
+	onPublish func()
+
 	// finalAtRegistration makes a registration for a confirmed
 	// transaction hold its confirmation and Done from the start.
 	finalAtRegistration bool
@@ -170,6 +173,9 @@ func (c *testChain) PublishTransaction(_ context.Context, tx *wire.MsgTx,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.onPublish != nil {
+		c.onPublish()
+	}
 	if c.publishErr != nil {
 		return c.publishErr
 	}
@@ -372,6 +378,23 @@ func (m *MemoryStore) clone() *MemoryStore {
 	}
 }
 
+// contextStore fails a transfer lookup whose context ended, as a database
+// store does and the memory store does not.
+type contextStore struct {
+	*MemoryStore
+}
+
+// ListTransfers fails once the context ended.
+func (s *contextStore) ListTransfers(ctx context.Context,
+	txid *chainhash.Hash) ([]Transfer, error) {
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return s.MemoryStore.ListTransfers(ctx, txid)
+}
+
 // testHarness is an embedded client on a test chain.
 type testHarness struct {
 	t      *testing.T
@@ -434,7 +457,7 @@ func (h *testHarness) restart() {
 
 	client, err := NewClient(&Config{
 		Network: tapsdk.NetworkRegtest,
-		Store:   h.store,
+		Store:   &contextStore{MemoryStore: h.store},
 		KeyRing: NewLocalKeyRing(h.keys),
 		Signer:  NewKeyRingSigner(h.keys),
 		Chain:   h.chain,
