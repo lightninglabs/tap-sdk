@@ -339,6 +339,66 @@ func TestCustomAnchorPathBuilderRejectsDuplicateTip(t *testing.T) {
 	require.ErrorContains(t, err, "duplicates asset predecessor")
 }
 
+// TestCustomAnchorPathBuilderRejectsConflictingPaths rejects inputs whose
+// proof paths spend one outpoint in two transactions, or whose outpoint
+// another input's path spends.
+func TestCustomAnchorPathBuilderRejectsConflictingPaths(t *testing.T) {
+	t.Parallel()
+
+	baseFile, base, baseKey := newAssetProofPathBase(t)
+	conflict := newAssetProofPathTransition(
+		t, base, baseKey, testPrivateKey(t, 56),
+	)
+	conflictBytes, err := conflict.Bytes()
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		path    *ProofPath
+		amount  uint64
+		errText string
+	}{{
+		name: "conflicting spend",
+		path: &ProofPath{
+			ConfirmedBaseProof: baseFile,
+			Steps: []ProofPathStep{{
+				TransitionProof: conflictBytes,
+			}},
+		},
+		amount:  conflict.Asset.Amount,
+		errText: "is spent by both",
+	}, {
+		name: "spent base",
+		path: &ProofPath{
+			ConfirmedBaseProof: baseFile,
+		},
+		amount:  base.Asset.Amount,
+		errText: "is spent by proof path transaction",
+	}}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newCustomAnchorPathBuilderFixture(t)
+			require.Equal(
+				t, baseFile, fixture.path.ConfirmedBaseProof,
+			)
+
+			request := fixture.request.Clone()
+			second := request.Inputs[0]
+			second.ID = "second-path"
+			second.ProofPath = test.path
+			second.Amount = test.amount
+			request.Inputs = append(request.Inputs, second)
+			request.Outputs[0].Amount += test.amount
+			builder := newTestTxBuilder(fixture.client)
+			builder.SetConfirmedProofVerifier(fixture.verifier)
+
+			_, err := builder.Build(context.Background(), request)
+			require.ErrorIs(t, err, ErrProofPathInvalid)
+			require.ErrorContains(t, err, test.errText)
+		})
+	}
+}
+
 type customAnchorPathBuilderFixture struct {
 	request     *Request
 	path        *ProofPath

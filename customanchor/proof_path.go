@@ -665,6 +665,15 @@ func (p *ProofPath) unmarshalBinaryAt(encoded []byte, depth int) error {
 func (p *ProofPath) Verify(ctx context.Context,
 	verifier ConfirmedProofVerifier) (*ProofPathSummary, error) {
 
+	return p.verify(ctx, verifier, make(spentOutpoints))
+}
+
+// verify is Verify with the outpoints that other paths of the same spend
+// already consume.
+func (p *ProofPath) verify(ctx context.Context,
+	verifier ConfirmedProofVerifier,
+	spent spentOutpoints) (*ProofPathSummary, error) {
+
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
@@ -686,7 +695,9 @@ func (p *ProofPath) Verify(ctx context.Context,
 		}
 	}
 
-	finalProof, err := p.verifyChain(ctx, verifier, unconfirmedVerifier)
+	finalProof, err := p.verifyChain(
+		ctx, verifier, unconfirmedVerifier, spent,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -724,7 +735,8 @@ func (p *ProofPath) Verify(ctx context.Context,
 // tip proof is returned.
 func (p *ProofPath) verifyChain(ctx context.Context,
 	verifier ConfirmedProofVerifier,
-	unconfirmedVerifier UnconfirmedAnchorVerifier) (*proof.Proof, error) {
+	unconfirmedVerifier UnconfirmedAnchorVerifier,
+	spent spentOutpoints) (*proof.Proof, error) {
 
 	verification, err := verifier.VerifyConfirmedProof(
 		ctx, cloneBytes(p.ConfirmedBaseProof),
@@ -780,7 +792,7 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 		coInputs := make([]proof.File, 0, len(coPaths))
 		for j, coPath := range coPaths {
 			coTip, err := coPath.verifyChain(
-				ctx, verifier, unconfirmedVerifier,
+				ctx, verifier, unconfirmedVerifier, spent,
 			)
 			if err != nil {
 				return nil, fmt.Errorf(
@@ -834,6 +846,11 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 		}
 		err = verifyAssetProofPathAnchorSpend(transition, expected)
 		if err != nil {
+			return nil, fmt.Errorf(
+				"verify step %d anchor inputs: %w", i, err,
+			)
+		}
+		if err := spent.add(&transition.AnchorTx); err != nil {
 			return nil, fmt.Errorf(
 				"verify step %d anchor inputs: %w", i, err,
 			)
@@ -1061,6 +1078,29 @@ func verifyAssetProofPathStepInputBinding(transition *proof.Proof,
 // spend every expected asset outpoint exactly once. The native verifier only
 // proves the spine predecessor is consumed; without this check a transition
 // could claim a co-input its Bitcoin transaction never spends.
+// spentOutpoints maps each outpoint that the transactions of a spend's proof
+// paths consume to the transaction that consumes it.
+type spentOutpoints map[wire.OutPoint]chainhash.Hash
+
+// add records the inputs of a transaction. Branches may share a
+// transaction, but two transactions never spend one outpoint.
+func (s spentOutpoints) add(tx *wire.MsgTx) error {
+	txid := tx.TxHash()
+	for _, input := range tx.TxIn {
+		outpoint := input.PreviousOutPoint
+		spender, ok := s[outpoint]
+		if ok && spender != txid {
+			return fmt.Errorf(
+				"%w: outpoint %v is spent by both %v and %v",
+				ErrProofPathInvalid, outpoint, spender, txid,
+			)
+		}
+		s[outpoint] = txid
+	}
+
+	return nil
+}
+
 func verifyAssetProofPathAnchorSpend(transition *proof.Proof,
 	expected map[wire.OutPoint]struct{}) error {
 

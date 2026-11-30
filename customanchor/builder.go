@@ -560,6 +560,7 @@ func (b *TxBuilder) resolveInputs(ctx context.Context,
 
 	inputs := make([]customAnchorInputMaterial, len(req.Inputs))
 	seenPrevIDs := make(map[asset.PrevID]struct{}, len(req.Inputs))
+	spent := make(spentOutpoints)
 	for idx := range req.Inputs {
 		requested := req.Inputs[idx]
 		var (
@@ -574,8 +575,8 @@ func (b *TxBuilder) resolveInputs(ctx context.Context,
 					"verifier is required", idx)
 			}
 			var err error
-			pathSummary, err = requested.ProofPath.Verify(
-				ctx, b.confirmedProofVerifier,
+			pathSummary, err = requested.ProofPath.verify(
+				ctx, b.confirmedProofVerifier, spent,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("verify input %d proof path: %w", idx,
@@ -752,6 +753,17 @@ func (b *TxBuilder) resolveInputs(ctx context.Context,
 		}
 		seenPrevIDs[prevID] = struct{}{}
 		inputs[idx] = input
+	}
+
+	// No transaction of a proof path may already spend an outpoint this
+	// transfer spends.
+	for idx, input := range inputs {
+		outpoint := input.proof.OutPoint()
+		if spender, ok := spent[outpoint]; ok {
+			return nil, fmt.Errorf("%w: input %d outpoint %v is "+
+				"spent by proof path transaction %v",
+				ErrProofPathInvalid, idx, outpoint, spender)
+		}
 	}
 
 	return inputs, nil
