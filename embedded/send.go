@@ -263,6 +263,10 @@ func (s *assetSend) fund(ctx context.Context, rawTemplate []byte,
 	if err != nil {
 		return nil, err
 	}
+	values := make([]int64, 0, len(funding.UnsignedTx.TxOut))
+	for _, txOut := range funding.UnsignedTx.TxOut {
+		values = append(values, txOut.Value)
+	}
 
 	changeIndex, err := s.wallet.FundAnchor(ctx, funding, feeRate)
 	if err != nil {
@@ -270,7 +274,9 @@ func (s *assetSend) fund(ctx context.Context, rawTemplate []byte,
 	}
 	s.funded = funding
 
-	anchorPkt, err := arrangeFunded(template, funding, changeIndex, credit)
+	anchorPkt, err := arrangeFunded(
+		template, funding, values, changeIndex, credit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -347,35 +353,71 @@ func fundingTemplate(template *psbt.Packet,
 // of the host wallet, and the outputs at their full values ahead of the
 // change, which also takes the value left over from the anchors. Without a
 // change output that value goes to the fee.
-func arrangeFunded(template, funded *psbt.Packet, changeIndex int32,
-	credit int64) (*psbt.Packet, error) {
+func arrangeFunded(template, funded *psbt.Packet, values []int64,
+	changeIndex int32, credit int64) (*psbt.Packet, error) {
 
 	templateTx, fundedTx := template.UnsignedTx, funded.UnsignedTx
 	wantOutputs := len(templateTx.TxOut)
 	if changeIndex >= 0 {
 		wantOutputs++
 	}
-	if len(fundedTx.TxOut) != wantOutputs ||
-		changeIndex >= int32(len(fundedTx.TxOut)) {
+	switch {
+	case changeIndex < -1:
+		return nil, fmt.Errorf("host wallet returned change output "+
+			"%d", changeIndex)
+
+	case len(funded.Outputs) != len(fundedTx.TxOut):
+		return nil, fmt.Errorf("host wallet returned %d outputs with "+
+			"%d PSBT outputs", len(fundedTx.TxOut),
+			len(funded.Outputs))
+
+	case len(fundedTx.TxOut) != wantOutputs ||
+		changeIndex >= int32(len(fundedTx.TxOut)):
 
 		return nil, fmt.Errorf("host wallet changed the anchor " +
 			"outputs")
 	}
+
+	// The host wallet may reorder the outputs it funded, but must keep
+	// their values: the engine restores the template's own values, so a
+	// value moved into the change would come out of the fee.
+	kept := make([]int64, 0, len(values))
 	for idx, txOut := range fundedTx.TxOut {
+		if int32(idx) == changeIndex {
+			continue
+		}
 		templated := slices.ContainsFunc(
 			templateTx.TxOut, func(out *wire.TxOut) bool {
 				return bytes.Equal(out.PkScript, txOut.PkScript)
 			},
 		)
-		if int32(idx) != changeIndex && !templated {
+		if !templated {
 			return nil, fmt.Errorf("host wallet changed the "+
 				"anchor output %d", idx)
 		}
+		kept = append(kept, txOut.Value)
 	}
+	slices.Sort(kept)
+	if !slices.Equal(kept, slices.Sorted(slices.Values(values))) {
+		return nil, fmt.Errorf("host wallet changed the value of an " +
+			"anchor output")
+	}
+
 	if len(fundedTx.TxIn) == 0 ||
 		len(funded.Inputs) != len(fundedTx.TxIn) {
 
 		return nil, fmt.Errorf("host wallet added no inputs")
+	}
+	spent := make(map[wire.OutPoint]struct{}, len(templateTx.TxIn))
+	for _, txIn := range templateTx.TxIn {
+		spent[txIn.PreviousOutPoint] = struct{}{}
+	}
+	for idx, txIn := range fundedTx.TxIn {
+		if _, ok := spent[txIn.PreviousOutPoint]; ok {
+			return nil, fmt.Errorf("host wallet input %d spends "+
+				"%v twice", idx, txIn.PreviousOutPoint)
+		}
+		spent[txIn.PreviousOutPoint] = struct{}{}
 	}
 
 	tx := wire.NewMsgTx(fundedTx.Version)

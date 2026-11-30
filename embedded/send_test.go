@@ -1,6 +1,7 @@
 package embedded
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -471,12 +472,17 @@ func TestArrangeFunded(t *testing.T) {
 	coin := newFundingInput(t, 0x51, 10_000)
 
 	// fund adds the coin and puts the change first, paying 300 satoshis
-	// for what the host wallet adds.
-	fund := func(pkScript []byte) (*psbt.Packet, int64) {
+	// for what the host wallet adds. It returns the values of the outputs
+	// the host wallet was asked to fund.
+	fund := func(pkScript []byte) (*psbt.Packet, []int64, int64) {
 		funding, credit, err := fundingTemplate(template, feeRate)
 		require.NoError(t, err)
 
 		tx := funding.UnsignedTx
+		var values []int64
+		for _, txOut := range tx.TxOut {
+			values = append(values, txOut.Value)
+		}
 		tx.AddTxIn(wire.NewTxIn(&coin.outpoint, nil, nil))
 		funding.Inputs = append(funding.Inputs, psbt.PInput{
 			WitnessUtxo: &wire.TxOut{
@@ -494,11 +500,11 @@ func TestArrangeFunded(t *testing.T) {
 			[]psbt.POutput{{}}, funding.Outputs...,
 		)
 
-		return funding, credit
+		return funding, values, credit
 	}
 
-	funded, credit := fund(coin.txOut.PkScript)
-	anchorPkt, err := arrangeFunded(template, funded, 0, credit)
+	funded, values, credit := fund(coin.txOut.PkScript)
+	anchorPkt, err := arrangeFunded(template, funded, values, 0, credit)
 	require.NoError(t, err)
 	require.Equal(
 		t, []wire.OutPoint{{Index: 0}, coin.outpoint},
@@ -516,19 +522,152 @@ func TestArrangeFunded(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 300+115, fee)
 
-	// A change output the host wallet does not report is an output it
-	// added.
-	_, err = arrangeFunded(template, funded, -1, credit)
-	require.ErrorContains(t, err, "changed the anchor outputs")
-
-	// A nested SegWit coin gains a signature script.
 	p2sh, err := txscript.NewScriptBuilder().
 		AddOp(txscript.OP_HASH160).
 		AddData(make([]byte, 20)).
 		AddOp(txscript.OP_EQUAL).
 		Script()
 	require.NoError(t, err)
-	nested, credit := fund(p2sh)
-	_, err = arrangeFunded(template, nested, 0, credit)
-	require.ErrorContains(t, err, "is not native SegWit")
+
+	tests := []struct {
+		name        string
+		pkScript    []byte
+		change      func(funded *psbt.Packet)
+		changeIndex int32
+		wantErr     string
+	}{{
+		// A change output the host wallet does not report is an
+		// output it added.
+		name:        "unreported change",
+		changeIndex: -1,
+		wantErr:     "changed the anchor outputs",
+	}, {
+		name:        "invalid change index",
+		changeIndex: -2,
+		wantErr:     "returned change output -2",
+	}, {
+		name: "value moved into the change",
+		change: func(funded *psbt.Packet) {
+			funded.UnsignedTx.TxOut[1].Value -= 100
+			funded.UnsignedTx.TxOut[0].Value += 100
+		},
+		wantErr: "changed the value of an anchor output",
+	}, {
+		name: "missing PSBT output",
+		change: func(funded *psbt.Packet) {
+			funded.Outputs = funded.Outputs[1:]
+		},
+		wantErr: "PSBT outputs",
+	}, {
+		name: "anchor spent twice",
+		change: func(funded *psbt.Packet) {
+			funded.UnsignedTx.TxIn[0].PreviousOutPoint =
+				wire.OutPoint{Index: 0}
+		},
+		wantErr: "twice",
+	}, {
+		// A nested SegWit coin gains a signature script.
+		name:     "nested SegWit coin",
+		pkScript: p2sh,
+		wantErr:  "is not native SegWit",
+	}}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pkScript := coin.txOut.PkScript
+			if tc.pkScript != nil {
+				pkScript = tc.pkScript
+			}
+			funded, values, credit := fund(pkScript)
+			if tc.change != nil {
+				tc.change(funded)
+			}
+
+			_, err := arrangeFunded(
+				template, funded, values, tc.changeIndex,
+				credit,
+			)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// TestPublishVerifiesAnchorTx refuses to record a transfer whose anchor
+// transaction the network would refuse, or to which the proofs of its
+// outputs do not commit, and leaves the asset inputs spendable.
+func TestPublishVerifiesAnchorTx(t *testing.T) {
+	tests := []struct {
+		name    string
+		change  func(pkt *psbt.Packet)
+		wantErr string
+	}{{
+		name: "invalid witness",
+		change: func(pkt *psbt.Packet) {
+			last := &pkt.Inputs[len(pkt.Inputs)-1]
+			witness := bytes.Clone(last.FinalScriptWitness)
+			witness[len(witness)-1] ^= 0x01
+			last.FinalScriptWitness = witness
+		},
+		wantErr: "does not verify",
+	}, {
+		name: "changed transaction",
+		change: func(pkt *psbt.Packet) {
+			pkt.UnsignedTx.TxOut[0].Value++
+		},
+		wantErr: "commits to anchor transaction",
+	}, {
+		name: "input spent twice",
+		change: func(pkt *psbt.Packet) {
+			last := len(pkt.Inputs) - 1
+			pkt.UnsignedTx.AddTxIn(wire.NewTxIn(
+				&pkt.UnsignedTx.TxIn[last].PreviousOutPoint,
+				nil, nil,
+			))
+			pkt.Inputs = append(pkt.Inputs, pkt.Inputs[last])
+		},
+		wantErr: "anchor transaction spends",
+	}, {
+		name: "negative output",
+		change: func(pkt *psbt.Packet) {
+			pkt.UnsignedTx.TxOut[0].Value = -1
+		},
+		wantErr: "outside the money range",
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sender, recipient := newSendHarness(t)
+			ctx := t.Context()
+
+			_, addr := recipient.newReceivingAddress(
+				sender, "verify", nil,
+			)
+			funded, _, _ := sender.fundSend(addr.Encoded, 300)
+			committed := sender.commitSend(funded, 1)
+
+			pkt, err := psbt.NewFromRawBytes(
+				bytes.NewReader(committed.request.AnchorPsbt),
+				false,
+			)
+			require.NoError(t, err)
+			tc.change(pkt)
+			var changed bytes.Buffer
+			require.NoError(t, pkt.Serialize(&changed))
+			committed.request.AnchorPsbt = changed.Bytes()
+
+			_, err = sender.client.PublishAndLogTransferWithRequest(
+				ctx, committed.request,
+			)
+			require.Equal(
+				t, codes.InvalidArgument, status.Code(err),
+			)
+			require.ErrorContains(t, err, tc.wantErr)
+
+			transfers, err := sender.store.ListTransfers(ctx, nil)
+			require.NoError(t, err)
+			require.Empty(t, transfers)
+			require.EqualValues(
+				t, receivedUnits, sender.ownedUnits(),
+			)
+		})
+	}
 }
