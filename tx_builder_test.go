@@ -3,10 +3,14 @@ package tapsdk
 import (
 	"bytes"
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/taproot-assets/address"
 	"github.com/lightninglabs/taproot-assets/asset"
@@ -529,13 +533,60 @@ func TestTxBuilder_ExecuteWithSkipBroadcast(t *testing.T) {
 	mockWalletKit.AssertExpectations(t)
 }
 
+// testAnchorScript is the Taproot script of the test anchor transactions.
+var testAnchorScript = append(
+	[]byte{txscript.OP_1, txscript.OP_DATA_32},
+	bytes.Repeat([]byte{0xfa}, 32)...,
+)
+
+// testAnchor returns an anchor PSBT that spends one coin of 2,000 satoshis
+// into one output of 1,000.
+func testAnchor(t *testing.T) *psbt.Packet {
+	t.Helper()
+
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(
+		&wire.OutPoint{Hash: chainhash.Hash{0xfa}}, nil, nil,
+	))
+	tx.AddTxOut(&wire.TxOut{Value: 1_000, PkScript: testAnchorScript})
+	pkt, err := psbt.NewFromUnsignedTx(tx)
+	require.NoError(t, err)
+	pkt.Inputs[0].WitnessUtxo = &wire.TxOut{
+		Value: 2_000, PkScript: testAnchorScript,
+	}
+
+	return pkt
+}
+
+// encodeTestPsbt serializes a PSBT.
+func encodeTestPsbt(t *testing.T, pkt *psbt.Packet) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	require.NoError(t, pkt.Serialize(&buf))
+
+	return buf.Bytes()
+}
+
+// signTestAnchor gives the last input of an anchor PSBT a final witness,
+// which leaves its transaction ID as it is.
+func signTestAnchor(t *testing.T, raw []byte) []byte {
+	t.Helper()
+
+	pkt, err := psbt.NewFromRawBytes(bytes.NewReader(raw), false)
+	require.NoError(t, err)
+	pkt.Inputs[len(pkt.Inputs)-1].FinalScriptWitness = []byte{0x01, 0x00}
+
+	return encodeTestPsbt(t, pkt)
+}
+
 func TestTxBuilder_AnchorSigning(t *testing.T) {
 	mockWalletKit := new(MockWalletKitClient)
 
 	ctx := context.Background()
 	signedPsbt := testVirtualPsbt(t, 1)
-	anchorPsbt := []byte("anchor_psbt")
-	signedAnchorPsbt := []byte("signed_anchor_psbt")
+	anchorPsbt := encodeTestPsbt(t, testAnchor(t))
+	signedAnchorPsbt := signTestAnchor(t, anchorPsbt)
 	finalAnchorTx := []byte("final_anchor_tx")
 	lockedUTXOs := []Outpoint{{Index: 11}}
 
@@ -576,6 +627,29 @@ func TestTxBuilder_AnchorSigning(t *testing.T) {
 	require.Equal(t, expectedPacket, packet)
 
 	mockWalletKit.AssertExpectations(t)
+}
+
+// TestTxBuilderRejectsChangedAnchor refuses to publish when the anchor signer
+// returns another transaction than the committed one, since the proofs of the
+// transfer commit to it.
+func TestTxBuilderRejectsChangedAnchor(t *testing.T) {
+	t.Parallel()
+
+	anchorPsbt := encodeTestPsbt(t, testAnchor(t))
+	changed := testAnchor(t)
+	changed.UnsignedTx.AddTxOut(&wire.TxOut{
+		Value: 500, PkScript: testAnchorScript,
+	})
+	changed.Outputs = append(changed.Outputs, psbt.POutput{})
+
+	_, err := newTxBuilder(new(MockWalletKitClient)).
+		SetSignedPsbts(testVirtualPsbt(t, 1)).
+		SetAnchorPsbt(anchorPsbt).
+		SetAnchorSigner(func(context.Context, []byte) ([]byte, error) {
+			return encodeTestPsbt(t, changed), nil
+		}).
+		Finish(context.Background())
+	require.ErrorContains(t, err, "anchor signer changed the anchor")
 }
 
 func TestTxBuilder_AnchorPsbtInjection(t *testing.T) {
@@ -684,25 +758,54 @@ func TestTxBuilderLegacyCommitDoesNotParsePackets(t *testing.T) {
 	mockWalletKit.AssertExpectations(t)
 }
 
+// testFundAnchor funds an anchor template with a coin of 10,000 satoshis and
+// change that leaves fee satoshis to the miner.
+func testFundAnchor(t *testing.T, template []byte, fee int64) *psbt.Packet {
+	t.Helper()
+
+	pkt, err := psbt.NewFromRawBytes(bytes.NewReader(template), false)
+	require.NoError(t, err)
+
+	coin := wire.OutPoint{Hash: chainhash.Hash{0xfb}, Index: 1}
+	pkt.UnsignedTx.AddTxIn(wire.NewTxIn(&coin, nil, nil))
+	pkt.Inputs = append(pkt.Inputs, psbt.PInput{
+		WitnessUtxo: &wire.TxOut{
+			Value: 10_000, PkScript: testAnchorScript,
+		},
+	})
+
+	change := -fee
+	for _, input := range pkt.Inputs {
+		change += input.WitnessUtxo.Value
+	}
+	for _, txOut := range pkt.UnsignedTx.TxOut {
+		change -= txOut.Value
+	}
+	pkt.UnsignedTx.AddTxOut(&wire.TxOut{
+		Value: change, PkScript: testAnchorScript,
+	})
+	pkt.Outputs = append(pkt.Outputs, psbt.POutput{})
+
+	return pkt
+}
+
 // TestTxBuilderCallerFundedAnchor exercises the caller-funded address-send
 // flow: every active and passive virtual PSBT is signed, the anchor funder
-// adds Bitcoin inputs to the prepared template and commits with SkipFunding,
-// the anchor signer signs the caller's inputs, and PublishAndLogTransfer
-// receives SignAnchorInputs and Label.
+// funds the template built from them at the builder's fee rate, Commit runs
+// with SkipFunding, the anchor signer signs the caller's inputs, and
+// PublishAndLogTransfer receives SignAnchorInputs and Label.
 func TestTxBuilderCallerFundedAnchor(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
 	mockWalletKit := new(MockWalletKitClient)
 	addr := encodeV2NoAmount(t)
+	feeRate := mustFeeRateSatPerVByte(t, 7)
 
 	fundedActive := [][]byte{[]byte("funded_a"), []byte("funded_b")}
 	fundedPassive := [][]byte{[]byte("funded_passive")}
 	signedActive := [][]byte{testVirtualPsbt(t, 1), testVirtualPsbt(t, 2)}
 	signedPassive := [][]byte{testVirtualPsbt(t, 3)}
-	fundedAnchor := []byte("funded_anchor_psbt")
-	committedAnchor := []byte("committed_anchor_psbt")
-	signedAnchor := []byte("signed_anchor_psbt")
 	finalAnchorTx := []byte("final_anchor_tx")
 
 	mockWalletKit.On("FundTransfer", ctx, mock.Anything, mock.Anything).
@@ -717,6 +820,16 @@ func TestTxBuilderCallerFundedAnchor(t *testing.T) {
 	mockWalletKit.On("SignVirtualPsbt", ctx, fundedPassive[0]).
 		Return(signedPassive[0], nil)
 
+	// The backend commits to the funded transaction as it is, and the
+	// funder fills the response in once it ran.
+	var (
+		fundedAnchor, signedAnchor []byte
+		committed                  = &CommitVirtualPsbtsResponse{
+			VirtualPsbts:      signedActive,
+			PassiveAssetPsbts: signedPassive,
+			ChangeOutputIndex: -1,
+		}
+	)
 	mockWalletKit.On("CommitVirtualPsbtsWithRequest", ctx,
 		mock.MatchedBy(func(req *CommitVirtualPsbtsRequest) bool {
 			return req != nil &&
@@ -728,12 +841,7 @@ func TestTxBuilderCallerFundedAnchor(t *testing.T) {
 					req.PassiveAssetPsbts, signedPassive,
 				) &&
 				req.Funding.SkipFunding
-		})).Return(&CommitVirtualPsbtsResponse{
-		AnchorPsbt:        committedAnchor,
-		VirtualPsbts:      signedActive,
-		PassiveAssetPsbts: signedPassive,
-		ChangeOutputIndex: -1,
-	}, nil)
+		})).Return(committed, nil)
 
 	expectedPacket := &AssetPacket{
 		AnchorTransaction:        finalAnchorTx,
@@ -756,65 +864,191 @@ func TestTxBuilderCallerFundedAnchor(t *testing.T) {
 				!req.SkipAnchorTxBroadcast
 		})).Return(expectedPacket, nil)
 
-	var gotTemplate []byte
+	var (
+		gotTemplate []byte
+		gotFeeRate  FeeRate
+	)
 	packet, err := newTxBuilder(mockWalletKit).
 		AddRecipient(addr, 120).
-		SetAnchorFunder(func(_ context.Context,
-			template []byte) ([]byte, error) {
+		SetFeeRate(feeRate).
+		SetAnchorFunder(func(_ context.Context, template []byte,
+			rate FeeRate) ([]byte, error) {
 
 			gotTemplate = append([]byte(nil), template...)
+			gotFeeRate = rate
+			fundedAnchor = encodeTestPsbt(
+				t, testFundAnchor(t, template, 700),
+			)
+			committed.AnchorPsbt = fundedAnchor
+
 			return fundedAnchor, nil
 		}).
 		SetAnchorSigner(func(_ context.Context,
 			anchorPsbt []byte) ([]byte, error) {
 
-			require.Equal(t, committedAnchor, anchorPsbt)
+			require.Equal(t, fundedAnchor, anchorPsbt)
+			signedAnchor = signTestAnchor(t, anchorPsbt)
+
 			return signedAnchor, nil
 		}).
 		SetSignAnchorInputs(true).
 		SetLabel("caller-funded").
 		Execute(ctx)
 	require.NoError(t, err)
-	require.NotEmpty(t, gotTemplate)
 	require.Equal(t, expectedPacket, packet)
+	require.Equal(t, feeRate, gotFeeRate)
+
+	// The template spends the inputs of the signed active and passive
+	// packets.
+	template, err := psbt.NewFromRawBytes(
+		bytes.NewReader(gotTemplate), false,
+	)
+	require.NoError(t, err)
+	var spent []uint32
+	for _, txIn := range template.UnsignedTx.TxIn {
+		spent = append(spent, txIn.PreviousOutPoint.Index)
+	}
+	require.ElementsMatch(t, []uint32{1, 2, 3}, spent)
 
 	mockWalletKit.AssertExpectations(t)
 }
 
+// TestTxBuilderSignsOnlyOwnPassive signs the passive packets of the builder's
+// own Fund and leaves those set with SetPassivePsbts as they come.
+func TestTxBuilderSignsOnlyOwnPassive(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	mockWalletKit := new(MockWalletKitClient)
+	funded := []byte("funded")
+	signed := testVirtualPsbt(t, 1)
+	passive := [][]byte{testVirtualPsbt(t, 2)}
+	anchorPsbt := encodeTestPsbt(t, testAnchor(t))
+
+	mockWalletKit.On("SignVirtualPsbt", ctx, funded).Return(signed, nil)
+	mockWalletKit.On("CommitVirtualPsbtsWithRequest", ctx,
+		commitVirtualPsbtsReq(
+			[][]byte{signed}, passive, mustFeeRateSatPerVByte(t, 1),
+		)).Return(&CommitVirtualPsbtsResponse{
+		AnchorPsbt:        anchorPsbt,
+		VirtualPsbts:      [][]byte{signed},
+		PassiveAssetPsbts: passive,
+		ChangeOutputIndex: -1,
+	}, nil)
+	mockWalletKit.On("PublishAndLogTransferWithRequest", ctx,
+		publishAndLogTransferReq(anchorPsbt, [][]byte{signed}, passive,
+			-1, nil, false)).Return(&AssetPacket{}, nil)
+
+	_, err := newTxBuilder(mockWalletKit).
+		SetFundedPsbts(funded).
+		SetPassivePsbts(passive).
+		Execute(ctx)
+	require.NoError(t, err)
+	mockWalletKit.AssertNumberOfCalls(t, "SignVirtualPsbt", 1)
+	mockWalletKit.AssertExpectations(t)
+}
+
+// TestTxBuilderCallerFundedErrors refuses a funding that drops or changes
+// the template, or whose outputs exceed its inputs, before Commit reaches the
+// backend, and an option the backend cannot serve before the first backend
+// call.
 func TestTxBuilderCallerFundedErrors(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
 
-	t.Run("empty funded anchor psbt", func(t *testing.T) {
-		t.Parallel()
+	fundingTests := []struct {
+		name    string
+		fund    func(t *testing.T, template []byte) []byte
+		wantErr string
+	}{{
+		name: "empty funded anchor psbt",
+		fund: func(*testing.T, []byte) []byte {
+			return nil
+		},
+		wantErr: "empty anchor PSBT",
+	}, {
+		name: "dropped template input",
+		fund: func(t *testing.T, template []byte) []byte {
+			pkt := testFundAnchor(t, template, 700)
+			pkt.UnsignedTx.TxIn = pkt.UnsignedTx.TxIn[1:]
+			pkt.Inputs = pkt.Inputs[1:]
 
-		mockWalletKit := new(MockWalletKitClient)
-		builder := newTxBuilder(mockWalletKit).
-			SetSignedPsbts(testVirtualPsbt(t, 1)).
-			SetAnchorFunder(func(context.Context, []byte) ([]byte, error) {
-				return nil, nil
-			})
+			return encodeTestPsbt(t, pkt)
+		},
+		wantErr: "dropped template input",
+	}, {
+		name: "changed template output",
+		fund: func(t *testing.T, template []byte) []byte {
+			pkt := testFundAnchor(t, template, 700)
+			pkt.UnsignedTx.TxOut[0].Value += 5_000
+			pkt.UnsignedTx.TxOut[1].Value -= 5_000
 
-		_, err := builder.Commit(ctx)
-		require.ErrorContains(t, err, "empty anchor PSBT")
-	})
+			return encodeTestPsbt(t, pkt)
+		},
+		wantErr: "changed template output 0",
+	}, {
+		name: "input spent twice",
+		fund: func(t *testing.T, template []byte) []byte {
+			pkt := testFundAnchor(t, template, 700)
+			pkt.UnsignedTx.AddTxIn(wire.NewTxIn(
+				&pkt.UnsignedTx.TxIn[0].PreviousOutPoint,
+				nil, nil,
+			))
+			pkt.Inputs = append(pkt.Inputs, pkt.Inputs[0])
 
-	t.Run("anchor funder requires custom anchor client", func(t *testing.T) {
-		t.Parallel()
+			return encodeTestPsbt(t, pkt)
+		},
+		wantErr: "twice",
+	}, {
+		name: "outputs exceed inputs",
+		fund: func(t *testing.T, template []byte) []byte {
+			return encodeTestPsbt(
+				t, testFundAnchor(t, template, -1),
+			)
+		},
+		wantErr: "outputs exceed its inputs",
+	}}
+	for _, tc := range fundingTests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-		legacy := &legacyOnlyWalletKitClient{
-			WalletKitClient: new(MockWalletKitClient),
-		}
-		builder := newTxBuilder(legacy).
-			SetSignedPsbts([]byte("signed")).
-			SetAnchorFunder(func(context.Context, []byte) ([]byte, error) {
-				return []byte("funded"), nil
-			})
+			// The backend has no expectation, so Commit must not
+			// reach it.
+			builder := newTxBuilder(new(MockWalletKitClient)).
+				SetSignedPsbts(testVirtualPsbt(t, 1)).
+				SetAnchorFunder(func(_ context.Context,
+					template []byte, _ FeeRate) ([]byte,
+					error) {
 
-		_, err := builder.Commit(ctx)
-		require.ErrorContains(t, err, "CustomAnchorWalletKitClient")
-	})
+					return tc.fund(t, template), nil
+				})
+
+			_, err := builder.Commit(ctx)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+
+	t.Run("anchor funder requires custom anchor client",
+		func(t *testing.T) {
+			t.Parallel()
+
+			legacy := &legacyOnlyWalletKitClient{
+				WalletKitClient: new(MockWalletKitClient),
+			}
+			builder := newTxBuilder(legacy).
+				SetSignedPsbts([]byte("signed")).
+				SetAnchorFunder(func(context.Context, []byte,
+					FeeRate) ([]byte, error) {
+
+					return []byte("funded"), nil
+				})
+
+			_, err := builder.Commit(ctx)
+			require.ErrorContains(
+				t, err, "CustomAnchorWalletKitClient",
+			)
+		})
 
 	t.Run("sign anchor inputs requires custom anchor client",
 		func(t *testing.T) {
@@ -833,4 +1067,105 @@ func TestTxBuilderCallerFundedErrors(t *testing.T) {
 				t, err, "CustomAnchorWalletKitClient",
 			)
 		})
+
+	// The legacy backend has no expectation, so signing must not reach it.
+	t.Run("sign checks the client", func(t *testing.T) {
+		t.Parallel()
+
+		legacy := &legacyOnlyWalletKitClient{
+			WalletKitClient: new(MockWalletKitClient),
+		}
+		_, err := newTxBuilder(legacy).
+			SetFundedPsbts([]byte("funded")).
+			SetLabel("legacy").
+			Sign(ctx)
+		require.ErrorContains(t, err, "CustomAnchorWalletKitClient")
+	})
+
+	// The legacy backend has no expectation, so funding must not reach it.
+	t.Run("label requires custom anchor client", func(t *testing.T) {
+		t.Parallel()
+
+		legacy := &legacyOnlyWalletKitClient{
+			WalletKitClient: new(MockWalletKitClient),
+		}
+		_, err := newTxBuilder(legacy).
+			AddRecipient(encodeV2NoAmount(t), 10).
+			SetLabel("legacy").
+			Execute(ctx)
+		require.ErrorContains(t, err, "CustomAnchorWalletKitClient")
+	})
+}
+
+// TestTxBuilderFinishRetry publishes the signed anchor transaction again when
+// a Finish is retried after a failed publish, without calling the anchor
+// signer a second time, since a finalized PSBT cannot be finalized again.
+func TestTxBuilderFinishRetry(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	mockWalletKit := new(MockWalletKitClient)
+	signedPsbt := testVirtualPsbt(t, 1)
+	anchorPsbt := encodeTestPsbt(t, testAnchor(t))
+	signedAnchor := signTestAnchor(t, anchorPsbt)
+	published := publishAndLogTransferReq(
+		signedAnchor, [][]byte{signedPsbt}, nil, -1, nil, false,
+	)
+	mockWalletKit.On("PublishAndLogTransferWithRequest", ctx, published).
+		Return(nil, errors.New("broadcast failed")).Once()
+	mockWalletKit.On("PublishAndLogTransferWithRequest", ctx, published).
+		Return(&AssetPacket{}, nil).Once()
+
+	var signed int
+	builder := newTxBuilder(mockWalletKit).
+		SetSignedPsbts(signedPsbt).
+		SetAnchorPsbt(anchorPsbt).
+		SetAnchorSigner(func(_ context.Context,
+			raw []byte) ([]byte, error) {
+
+			signed++
+
+			return signTestAnchor(t, raw), nil
+		})
+
+	_, err := builder.Finish(ctx)
+	require.ErrorContains(t, err, "broadcast failed")
+	_, err = builder.Finish(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, signed)
+
+	mockWalletKit.AssertExpectations(t)
+}
+
+// TestTxBuilderSignsPassiveOnce signs the passive packets of the builder's
+// own Fund once, however often the active ones are signed.
+func TestTxBuilderSignsPassiveOnce(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	mockWalletKit := new(MockWalletKitClient)
+	funded := []byte("funded")
+	passive := []byte("passive")
+
+	mockWalletKit.On("FundTransfer", ctx, mock.Anything, mock.Anything).
+		Return(&FundedTransfer{
+			FundedPsbts:       [][]byte{funded},
+			PassiveAssetPsbts: [][]byte{passive},
+		}, nil)
+	mockWalletKit.On("SignVirtualPsbt", ctx, funded).
+		Return(testVirtualPsbt(t, 1), nil)
+	mockWalletKit.On("SignVirtualPsbt", ctx, passive).
+		Return(testVirtualPsbt(t, 2), nil).Once()
+
+	builder := newTxBuilder(mockWalletKit).
+		AddRecipient(encodeV2NoAmount(t), 10)
+	_, err := builder.Fund(ctx)
+	require.NoError(t, err)
+	_, err = builder.Sign(ctx)
+	require.NoError(t, err)
+	_, err = builder.Sign(ctx)
+	require.NoError(t, err)
+
+	mockWalletKit.AssertNumberOfCalls(t, "SignVirtualPsbt", 3)
+	mockWalletKit.AssertExpectations(t)
 }

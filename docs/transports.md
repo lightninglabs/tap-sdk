@@ -294,11 +294,17 @@ packet, err := wallet.NewTxBuilder().
     Execute(ctx)
 ```
 
-`TxBuilder` calls `FundTransfer`, signs every active and passive virtual
-packet with `SignVirtualPsbt`, hands the anchor PSBT template to
-`SetAnchorFunder`, commits with `SkipFunding` via
-`CommitVirtualPsbtsWithRequest`, hands the committed anchor PSBT to
-`SetAnchorSigner`, and publishes with `PublishAndLogTransferWithRequest`.
+`TxBuilder` calls `FundTransfer` and signs every virtual packet it returns,
+active and passive, with `SignVirtualPsbt`. It hands the anchor PSBT template
+and the fee rate to the `AnchorFunder`, which appends the caller's inputs and
+change and leaves the template's inputs and outputs as they are. The builder
+checks that, and that the inputs cover the outputs, before it commits with
+`SkipFunding` through `CommitVirtualPsbtsWithRequest`. The `AnchorSigner`
+signs the caller's inputs of the committed PSBT without changing its
+transaction, which the builder also checks, and the builder publishes with
+`PublishAndLogTransferWithRequest`. A publish that fails after the backend
+recorded the transfer is retried with `Finish`, not with a new builder, which
+would pay again.
 `SendAsset` does all of this in one call. On a tapd, lnd pays for the anchor
 transaction. On the engine, `SendAsset` runs the same `TxBuilder` steps with
 the `AnchorWallet` the host sets in `SendConfig.Wallet`. That wallet funds the

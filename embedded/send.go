@@ -249,9 +249,9 @@ func (c *Client) newAssetSend(ctx context.Context,
 }
 
 // fund has the host wallet fund the anchor transaction template, whose inputs
-// are the asset anchors.
-func (s *assetSend) fund(ctx context.Context, rawTemplate []byte) ([]byte,
-	error) {
+// are the asset anchors, at the fee rate of the send.
+func (s *assetSend) fund(ctx context.Context, rawTemplate []byte,
+	feeRate tapsdk.FeeRate) ([]byte, error) {
 
 	template, err := psbt.NewFromRawBytes(
 		bytes.NewReader(rawTemplate), false,
@@ -259,12 +259,12 @@ func (s *assetSend) fund(ctx context.Context, rawTemplate []byte) ([]byte,
 	if err != nil {
 		return nil, fmt.Errorf("decode anchor template: %w", err)
 	}
-	funding, credit, err := fundingTemplate(template, s.feeRate)
+	funding, credit, err := fundingTemplate(template, feeRate)
 	if err != nil {
 		return nil, err
 	}
 
-	changeIndex, err := s.wallet.FundAnchor(ctx, funding, s.feeRate)
+	changeIndex, err := s.wallet.FundAnchor(ctx, funding, feeRate)
 	if err != nil {
 		return nil, fmt.Errorf("fund anchor transaction: %w", err)
 	}

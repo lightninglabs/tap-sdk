@@ -211,8 +211,8 @@ func sendFromEmbedded(t *testing.T, ctx context.Context, h *TestHarness,
 	var fundingIndex int
 	packet, err := node.Wallet.NewTxBuilder().
 		AddRecipient(addr, amount).
-		SetAnchorFunder(func(ctx context.Context,
-			template []byte) ([]byte, error) {
+		SetAnchorFunder(func(ctx context.Context, template []byte,
+			_ tapsdk.FeeRate) ([]byte, error) {
 
 			anchor, err := psbt.NewFromRawBytes(
 				bytes.NewReader(template), false,
