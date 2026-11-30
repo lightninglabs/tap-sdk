@@ -57,6 +57,10 @@ func TestEmbeddedAddressSend(t *testing.T) {
 		// issuances is the number of issuances of the group the
 		// engine holds and pays from. Zero means one.
 		issuances int
+
+		// sendAsset pays with Wallet.Send, which the host wallet of
+		// the engine funds, instead of TxBuilder.
+		sendAsset bool
 	}{{
 		name: "ungrouped",
 	}, {
@@ -72,6 +76,11 @@ func TestEmbeddedAddressSend(t *testing.T) {
 		name:      "grouped across two issuances",
 		grouped:   true,
 		issuances: 2,
+	}, {
+		name:      "SendAsset across two issuances",
+		grouped:   true,
+		issuances: 2,
+		sendAsset: true,
 	}}
 
 	for _, tc := range tests {
@@ -101,7 +110,7 @@ func TestEmbeddedAddressSend(t *testing.T) {
 			node := h.NewEmbeddedNode(t)
 			testEmbeddedAddressSend(
 				t, ctx, h, node, lnd, minted, tc.courier,
-				max(tc.issuances, 1),
+				max(tc.issuances, 1), tc.sendAsset,
 			)
 		})
 	}
@@ -109,7 +118,7 @@ func TestEmbeddedAddressSend(t *testing.T) {
 
 func testEmbeddedAddressSend(t *testing.T, ctx context.Context,
 	h *TestHarness, node *EmbeddedNode, lnd *lndWalletKit,
-	minted *MintResult, courier string, issuances int) {
+	minted *MintResult, courier string, issuances int, sendAsset bool) {
 
 	timeout := balanceTimeoutFor(minted.Ref)
 
@@ -158,10 +167,18 @@ func testEmbeddedAddressSend(t *testing.T, ctx context.Context,
 		require.Equal(t, courier, addr.ProofCourierAddr)
 	}
 
-	txid, packet := sendFromEmbedded(
-		t, ctx, h, node, lnd, addr.Encoded, sent,
-	)
-	require.Len(t, packet.VirtualTransactions, issuances)
+	var txid chainhash.Hash
+	if sendAsset {
+		txid = sendAssetFromEmbedded(
+			t, ctx, node, addr.Encoded, sent, issuances,
+		)
+	} else {
+		var packet *tapsdk.AssetPacket
+		txid, packet = sendFromEmbedded(
+			t, ctx, h, node, lnd, addr.Encoded, sent,
+		)
+		require.Len(t, packet.VirtualTransactions, issuances)
+	}
 	h.MineBlocks(t, defaultMineBlocks)
 	node.WaitForTransferState(t, ctx, txid, embedded.TransferFinal)
 	h.WaitForSync(t, ctx, h.BobClient, defaultSyncTimeout)
@@ -263,6 +280,52 @@ func sendFromEmbedded(t *testing.T, ctx context.Context, h *TestHarness,
 	node.WaitForTransferState(t, ctx, txid, embedded.TransferPending)
 
 	return txid, packet
+}
+
+// sendAssetFromEmbedded sends amount units from the engine to a Taproot Asset
+// address with Wallet.Send, after an estimate of its cost, and returns the
+// anchor transaction ID. The host wallet of the engine pays for the anchor
+// transaction.
+func sendAssetFromEmbedded(t *testing.T, ctx context.Context,
+	node *EmbeddedNode, addr string, amount uint64,
+	issuances int) chainhash.Hash {
+
+	t.Helper()
+
+	estimate, err := node.Client.EstimateSend(
+		ctx, &tapsdk.SendAssetRequest{
+			Recipients: []tapsdk.Recipient{
+				tapsdk.RecipientWithAmount(addr, amount),
+			},
+		},
+	)
+	require.NoError(t, err)
+
+	// The fee covers what lnd-alice adds and the weight of one asset
+	// anchor per issuance, 115 satoshis each at 2 sat/vB.
+	require.EqualValues(
+		t, 2*embeddedITestAnchorVSize+issuances*115, estimate.ChainFee,
+	)
+	require.EqualValues(t, 1_000, estimate.RecipientAnchorValue)
+
+	transfer, err := node.Wallet.Send(
+		ctx, addr, tapsdk.WithAmount(amount),
+		tapsdk.WithLabel(uniqueEventLabel("embedded-send-asset")),
+	)
+	require.NoError(t, err)
+	require.Equal(t, estimate.ChainFee, transfer.AnchorTxChainFees)
+
+	spent := make(map[tapsdk.AssetID]struct{})
+	for _, input := range transfer.Inputs {
+		spent[input.IssuanceID] = struct{}{}
+	}
+	require.Len(t, spent, issuances)
+
+	txid, err := chainhash.NewHashFromStr(transfer.AnchorTxid)
+	require.NoError(t, err)
+	node.WaitForTransferState(t, ctx, *txid, embedded.TransferPending)
+
+	return *txid
 }
 
 // TestEmbeddedAddressSendReorg has one embedded engine pay another across a

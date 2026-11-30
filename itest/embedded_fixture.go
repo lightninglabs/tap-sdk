@@ -86,7 +86,8 @@ func (h *TestHarness) NewEmbeddedNode(t testing.TB,
 			DefaultCourier: bobCourier,
 		},
 		Send: &embedded.SendConfig{
-			Dial: courier.NewDialer(endpoints),
+			Dial:   courier.NewDialer(endpoints),
+			Wallet: &lndAnchorWallet{t: t, h: h},
 		},
 	})
 	require.NoError(t, err)
@@ -108,6 +109,109 @@ func (h *TestHarness) NewEmbeddedNode(t testing.TB,
 		keys:   keys,
 		log:    logger,
 	}
+}
+
+// embeddedITestAnchorVSize is the size the host wallet of an engine pays a
+// fee for.
+const embeddedITestAnchorVSize = 300
+
+// lndAnchorWallet is the host wallet of an engine: it pays for each anchor
+// transaction with a new output locked to a key of lnd-alice.
+type lndAnchorWallet struct {
+	t testing.TB
+	h *TestHarness
+
+	mu      sync.Mutex
+	lnd     *lndWalletKit
+	funding map[wire.OutPoint]*lndFundingInput
+}
+
+// EstimateFeeRate returns 2 sat/vB.
+func (w *lndAnchorWallet) EstimateFeeRate(context.Context,
+	uint32) (tapsdk.FeeRate, error) {
+
+	return tapsdk.NewFeeRateSatPerVByte(2)
+}
+
+// FundAnchor adds a new output of lnd-alice and the change to it.
+func (w *lndAnchorWallet) FundAnchor(ctx context.Context, pkt *psbt.Packet,
+	feeRate tapsdk.FeeRate) (int32, error) {
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.lnd == nil {
+		w.lnd = newAliceLndWalletKit(w.t)
+		w.funding = make(map[wire.OutPoint]*lndFundingInput)
+	}
+	funding := w.h.fundLndInput(w.t, ctx, w.lnd)
+
+	pkt.UnsignedTx.AddTxIn(wire.NewTxIn(&funding.outpoint, nil, nil))
+	pkt.Inputs = append(pkt.Inputs, funding.psbtInput())
+
+	change := -int64(feeRate.SatPerVByteCeil()) * embeddedITestAnchorVSize
+	for _, input := range pkt.Inputs {
+		change += input.WitnessUtxo.Value
+	}
+	for _, txOut := range pkt.UnsignedTx.TxOut {
+		change -= txOut.Value
+	}
+	pkt.UnsignedTx.AddTxOut(&wire.TxOut{
+		Value:    change,
+		PkScript: funding.txOut.PkScript,
+	})
+	pkt.Outputs = append(pkt.Outputs, funding.psbtChangeOutput())
+	w.funding[funding.outpoint] = funding
+
+	return int32(len(pkt.UnsignedTx.TxOut) - 1), nil
+}
+
+// SignAnchor has lnd-alice sign the inputs FundAnchor added and finalizes
+// them.
+func (w *lndAnchorWallet) SignAnchor(ctx context.Context,
+	pkt *psbt.Packet) error {
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	var unsigned bytes.Buffer
+	if err := pkt.Serialize(&unsigned); err != nil {
+		return err
+	}
+	raw, err := w.lnd.signPsbt(ctx, unsigned.Bytes())
+	if err != nil {
+		return err
+	}
+	signed, err := psbt.NewFromRawBytes(bytes.NewReader(raw), false)
+	if err != nil {
+		return err
+	}
+
+	for idx, txIn := range pkt.UnsignedTx.TxIn {
+		if _, ok := w.funding[txIn.PreviousOutPoint]; !ok {
+			continue
+		}
+		if err := psbt.Finalize(signed, idx); err != nil {
+			return fmt.Errorf("finalize input %d: %w", idx, err)
+		}
+		pkt.Inputs[idx] = signed.Inputs[idx]
+	}
+
+	return nil
+}
+
+// ReleaseAnchor forgets the outputs FundAnchor added.
+func (w *lndAnchorWallet) ReleaseAnchor(_ context.Context,
+	pkt *psbt.Packet) error {
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for _, txIn := range pkt.UnsignedTx.TxIn {
+		delete(w.funding, txIn.PreviousOutPoint)
+	}
+
+	return nil
 }
 
 // courierEndpoint returns how the engine reaches the courier of a tapd node
