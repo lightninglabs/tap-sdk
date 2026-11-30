@@ -137,13 +137,14 @@ It covers what a wallet needs to hold and move assets:
 - receive the transfers sent to those addresses, and list them with
   `AddrReceives`;
 - fund a transfer to V2 addresses with `FundTransfer`, and deliver its proofs
-  to the recipients once it confirms, when the host sets `Config.Send`.
+  to the recipients once it confirms, when the host sets `Config.Send`;
+- pay V2 addresses in one `SendAsset` call (`Wallet.Send`), when
+  `Config.Send` also sets a `Wallet` that pays for the anchor transaction.
 
 Every other call returns `codes.Unimplemented`: minting, universe queries,
-`SendAsset`, burns and event streams. The engine
-holds no Bitcoin, so `CommitVirtualPsbts` accepts caller-funded anchor
-transactions only, and `customanchor.QueryCapabilities` reports wallet funding
-as unsupported.
+burns and event streams. The engine holds no Bitcoin, so `CommitVirtualPsbts`
+accepts caller-funded anchor transactions only, and
+`customanchor.QueryCapabilities` reports wallet funding as unsupported.
 
 The engine has no universe, so `Wallet.GetBalance` and `Wallet.ListBalances`
 treat an asset as known when the wallet holds or has spent an output of it.
@@ -298,8 +299,24 @@ packet with `SignVirtualPsbt`, hands the anchor PSBT template to
 `SetAnchorFunder`, commits with `SkipFunding` via
 `CommitVirtualPsbtsWithRequest`, hands the committed anchor PSBT to
 `SetAnchorSigner`, and publishes with `PublishAndLogTransferWithRequest`.
-`SendAsset` does all of this in one call on a tapd, which pays for the anchor
-from lnd. The engine holds no Bitcoin, so that call stays unimplemented.
+`SendAsset` does all of this in one call. On a tapd, lnd pays for the anchor
+transaction. On the engine, `SendAsset` runs the same `TxBuilder` steps with
+the `AnchorWallet` the host sets in `SendConfig.Wallet`. That wallet funds the
+outputs of the template, from which the engine took the value of the asset
+anchors less the fee for their weight, and returns the index of its change.
+The engine then puts the anchors ahead of the wallet's inputs, which must be
+native SegWit, and the wallet signs its inputs. A Taproot change output
+carries its internal key, because the proofs show that it holds no asset.
+Sends run one at a time. A send that fails before the engine records it
+releases the inputs of the host wallet. A send whose broadcast fails after the
+engine recorded it returns the recorded transfer and keeps the inputs, because
+the engine broadcasts it again until it confirms.
+
+`Client.EstimateSend` takes the same steps up to the funded anchor
+transaction, reports its fee and the satoshis that the recipients' anchor
+outputs hold, and releases the inputs. The sender pays both. Like a send, an
+estimate derives the keys of the change and signs the virtual transactions,
+so a wallet estimates once the user chose an amount, not on every edit.
 
 A mailbox takes a message only with the proof that its output confirmed, so
 the engine delivers each output that pays an address once the anchor
