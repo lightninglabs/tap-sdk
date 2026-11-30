@@ -414,6 +414,10 @@ type testHarness struct {
 	// restart.
 	activationHeight uint32
 
+	// coAnchored is an asset whose units a transfer moves into the anchor
+	// output of its recipient as well.
+	coAnchored *mintedAsset
+
 	// courier is the proof courier of a wallet with addresses.
 	courier *memCourier
 

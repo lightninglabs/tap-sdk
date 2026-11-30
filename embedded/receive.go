@@ -13,9 +13,11 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/taproot-assets/address"
 	"github.com/lightninglabs/taproot-assets/asset"
+	"github.com/lightninglabs/taproot-assets/commitment"
 	"github.com/lightninglabs/taproot-assets/proof"
 	"github.com/lightningnetwork/lnd/keychain"
 )
@@ -416,6 +418,7 @@ func (r *receiver) advanceOnce(ctx context.Context, id receiveID) (bool,
 
 	var (
 		assetProofs = make([]AssetProof, len(outputs))
+		tips        = make([]*proof.Proof, len(outputs))
 		tip         *proof.Proof
 	)
 	for idx, output := range outputs {
@@ -440,6 +443,7 @@ func (r *receiver) advanceOnce(ctx context.Context, id receiveID) (bool,
 		if err != nil {
 			return true, r.fail(ctx, record, payload, err)
 		}
+		tips[idx] = tip
 
 		var blob bytes.Buffer
 		if err := files[idx].Encode(&blob); err != nil {
@@ -450,6 +454,9 @@ func (r *receiver) advanceOnce(ctx context.Context, id receiveID) (bool,
 			ProofFile:    blob.Bytes(),
 			Owned:        !stale,
 		}
+	}
+	if err := matchAnchorOutput(addr, tips); err != nil {
+		return true, r.fail(ctx, record, payload, err)
 	}
 
 	r.e.transferMu.Lock()
@@ -768,6 +775,69 @@ func matchReceive(addr *receiveAddress, outpoint wire.OutPoint,
 	if commitment != nil && commitment.TapSiblingPreimage != nil {
 		return fmt.Errorf("anchor output of asset %v commits to a "+
 			"script the address does not name", output.assetID)
+	}
+
+	return nil
+}
+
+// matchAnchorOutput checks that the anchor output of a receive commits to the
+// assets of its proofs, the alternate leaves they disclose and nothing else.
+// A spend of the output must carry every asset it commits to, so an output
+// with an asset the proofs leave out cannot be spent.
+func matchAnchorOutput(addr *receiveAddress, tips []*proof.Proof) error {
+	first := tips[0]
+	version := first.InclusionProof.CommitmentProof.TaprootAssetProof.
+		Version
+
+	var (
+		assets    = make([]*asset.Asset, 0, len(tips))
+		altLeaves []asset.AltLeaf[asset.Asset]
+		leafKeys  = make(map[[32]byte]struct{})
+	)
+	for _, tip := range tips {
+		// The split commitment of a split asset is not part of the
+		// committed leaf.
+		committed := tip.Asset.Copy()
+		if committed.HasSplitCommitmentWitness() {
+			committed.PrevWitnesses[0].SplitCommitment = nil
+		}
+		assets = append(assets, committed)
+
+		// Each proof of the output discloses its alternate leaves.
+		for _, leaf := range tip.AltLeaves {
+			key := leaf.AssetCommitmentKey()
+			if _, ok := leafKeys[key]; ok {
+				continue
+			}
+			leafKeys[key] = struct{}{}
+			altLeaves = append(altLeaves, leaf)
+		}
+	}
+
+	tapCommitment, err := commitment.FromAssets(&version, assets...)
+	if err != nil {
+		return fmt.Errorf("rebuild anchor commitment: %w", err)
+	}
+	if err := asset.ValidAltLeaves(altLeaves); err != nil {
+		return fmt.Errorf("alternate leaves: %w", err)
+	}
+	if err := tapCommitment.MergeAltLeaves(altLeaves); err != nil {
+		return fmt.Errorf("merge alternate leaves: %w", err)
+	}
+
+	tapscriptRoot := tapCommitment.TapscriptRoot(nil)
+	outputKey := txscript.ComputeTaprootOutputKey(
+		&addr.tap.InternalKey, tapscriptRoot[:],
+	)
+	expected, err := txscript.PayToTaprootScript(outputKey)
+	if err != nil {
+		return fmt.Errorf("derive anchor output script: %w", err)
+	}
+
+	anchor := first.AnchorTx.TxOut[first.InclusionProof.OutputIndex]
+	if !bytes.Equal(expected, anchor.PkScript) {
+		return errors.New("anchor output commits to assets the " +
+			"proofs do not disclose")
 	}
 
 	return nil
