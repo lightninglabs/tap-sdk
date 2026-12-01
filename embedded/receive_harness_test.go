@@ -438,6 +438,9 @@ type anchorPlan struct {
 
 	// leaves are tapscript leaves the output commits to.
 	leaves []tapsdk.TapLeaf
+
+	// coAnchored is an asset of the sender the output holds as well.
+	coAnchored *mintedAsset
 }
 
 // payAddress has the wallet h send amount units of an asset it holds to an
@@ -474,6 +477,8 @@ func (h *testHarness) payAddress(encoded string, minted *mintedAsset,
 	recipient := tapsdk.ScriptKey{
 		PubKey: sdkPubKey(h.t, scriptKey.PubKey),
 	}
+	h.coAnchored = plan.coAnchored
+	defer func() { h.coAnchored = nil }()
 	sent := h.commitTransferTo(
 		minted, receivedUnits, amount, h.sends,
 		customanchor.AssetScriptPlan{

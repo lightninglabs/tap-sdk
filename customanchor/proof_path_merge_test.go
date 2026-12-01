@@ -148,6 +148,95 @@ func TestAssetProofPathMergeBindingRejectsDuplicates(t *testing.T) {
 	require.ErrorContains(t, err, "duplicate co-input outpoint")
 }
 
+// TestAssetProofPathRejectsDoubleSpends rejects a path in which two different
+// transactions spend one outpoint, across its branches.
+func TestAssetProofPathRejectsDoubleSpends(t *testing.T) {
+	t.Parallel()
+
+	baseFile, base, baseKey := newAssetProofPathBase(t)
+	spend := func(sources []*proof.Proof, keys []*btcec.PrivateKey,
+		recipient byte) (*proof.Proof, []byte) {
+
+		transition := newAssetProofPathMergeTransition(
+			t, sources, keys, testPrivateKey(t, recipient),
+		)
+		encoded, err := transition.Bytes()
+		require.NoError(t, err)
+
+		return transition, encoded
+	}
+
+	first, firstBytes := spend(
+		[]*proof.Proof{base}, []*btcec.PrivateKey{baseKey}, 3,
+	)
+	second, secondBytes := spend(
+		[]*proof.Proof{base}, []*btcec.PrivateKey{baseKey}, 4,
+	)
+	firstKey, secondKey := testPrivateKey(t, 3), testPrivateKey(t, 4)
+
+	// The merge spends the base a second time, beside its own spend.
+	_, againBytes := spend(
+		[]*proof.Proof{first, base},
+		[]*btcec.PrivateKey{firstKey, baseKey}, 5,
+	)
+
+	// The merge joins two spends of the base.
+	_, joinBytes := spend(
+		[]*proof.Proof{first, second},
+		[]*btcec.PrivateKey{firstKey, secondKey}, 5,
+	)
+
+	tests := []struct {
+		name string
+		path *ProofPath
+	}{{
+		name: "spent output",
+		path: &ProofPath{
+			ConfirmedBaseProof: baseFile,
+			Steps: []ProofPathStep{{
+				TransitionProof: firstBytes,
+			}, {
+				TransitionProof: againBytes,
+				CoInputPaths: []*ProofPath{{
+					ConfirmedBaseProof: baseFile,
+				}},
+			}},
+		},
+	}, {
+		name: "conflicting branches",
+		path: &ProofPath{
+			ConfirmedBaseProof: baseFile,
+			Steps: []ProofPathStep{{
+				TransitionProof: firstBytes,
+			}, {
+				TransitionProof: joinBytes,
+				CoInputPaths: []*ProofPath{{
+					ConfirmedBaseProof: baseFile,
+					Steps: []ProofPathStep{{
+						TransitionProof: secondBytes,
+					}},
+				}},
+			}},
+		},
+	}}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, test.path.Validate())
+
+			verifier := &testConfirmedProofVerifier{
+				result: &ConfirmedProofVerification{
+					AnchorAssetInventoryComplete: true,
+				},
+			}
+			_, err := test.path.Verify(
+				context.Background(), verifier,
+			)
+			require.ErrorIs(t, err, ErrProofPathInvalid)
+			require.ErrorContains(t, err, "is spent by both")
+		})
+	}
+}
+
 // assetProofPathMergeFixture is a two-base merge: the shape a round's
 // commitment transition has when it batches two boarded outputs into one
 // asset output.

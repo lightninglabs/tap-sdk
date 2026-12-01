@@ -19,6 +19,7 @@ import (
 	"github.com/lightninglabs/taproot-assets/proof"
 	"github.com/lightninglabs/taproot-assets/taprpc"
 	"github.com/lightninglabs/taproot-assets/tapscript"
+	lfn "github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -162,6 +163,47 @@ func (h *testHarness) commitTransferTo(source *mintedAsset, total,
 				Anchor: customanchor.OutputPlan{
 					InternalKey: *changeAnchor,
 				},
+			},
+		)
+	}
+
+	// All units of another asset of the wallet go into the anchor output
+	// of the recipient, to a key of the wallet.
+	if other := h.coAnchored; other != nil {
+		otherKey, err := h.client.DeriveScriptKey(ctx)
+		require.NoError(h.t, err)
+
+		tx.AddTxIn(wire.NewTxIn(&other.outpoint, nil, nil))
+		request.Inputs = append(request.Inputs, customanchor.AssetInput{
+			ID:        "input-other",
+			AssetRef:  other.ref,
+			Amount:    receivedUnits,
+			ProofFile: other.proofFile,
+			Witness: customanchor.AssetWitnessPlan{
+				Mode: customanchor.AssetWitnessBackendSigner,
+			},
+		})
+		request.Outputs = append(
+			request.Outputs, customanchor.AssetOutput{
+				ID:                "other",
+				AssetRef:          other.ref,
+				Amount:            receivedUnits,
+				AnchorOutputIndex: 0,
+				AnchorValueSat:    1_000,
+				Script: customanchor.AssetScriptPlan{
+					Mode: customanchor.AssetScriptExternal,
+					External: &customanchor.
+						AssetExternalScriptPlan{
+						ScriptKey: *otherKey,
+					},
+				},
+				Anchor: request.Outputs[0].Anchor,
+			},
+		)
+		request.SigningPlans = append(
+			request.SigningPlans, customanchor.InputSigningPlan{
+				InputIndex:    2,
+				BackendSigned: &customanchor.BackendSignedPlan{},
 			},
 		)
 	}
@@ -668,6 +710,97 @@ func TestTransferSpendsChange(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, verified.Valid)
 	require.EqualValues(t, 400, verified.DecodedProof.Amount)
+}
+
+// TestActivationHeight maps each network to its proof activation height.
+func TestActivationHeight(t *testing.T) {
+	t.Parallel()
+
+	none := lfn.None[uint32]()
+	tests := []struct {
+		network  tapsdk.Network
+		override uint32
+		want     lfn.Option[uint32]
+	}{
+		{
+			tapsdk.NetworkMainnet, 0,
+			lfn.Some(proof.MainNetActivationHeight),
+		},
+		{
+			tapsdk.NetworkSignet, 0,
+			lfn.Some(proof.SigNetActivationHeight),
+		},
+		{
+			tapsdk.NetworkTestnet, 0,
+			lfn.Some(proof.TestNet3ActivationHeight),
+		},
+		{
+			tapsdk.NetworkTestnet4, 0,
+			lfn.Some(proof.TestNet4ActivationHeight),
+		},
+		{tapsdk.NetworkRegtest, 0, none},
+		{tapsdk.NetworkSimnet, 0, none},
+		{tapsdk.NetworkRegtest, 5, lfn.Some[uint32](5)},
+		{tapsdk.NetworkMainnet, 5, lfn.Some[uint32](5)},
+	}
+	for _, test := range tests {
+		e, err := newEngine(&Config{
+			Network:               test.network,
+			ProofActivationHeight: test.override,
+		})
+		require.NoError(t, err)
+		require.Equal(t, test.want, e.activationHeight)
+		require.Equal(
+			t, test.want,
+			e.verifierCtx(t.Context()).ActivationHeight,
+		)
+	}
+}
+
+// TestVerifyProofActivationRules rejects a split proof without its root
+// locator proof once the activation rules apply.
+func TestVerifyProofActivationRules(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := t.Context()
+
+	minted := h.receive("activation")
+	sent := h.commitTransfer(minted, 1_000, 600, 7)
+	_, err := customanchor.PublishTransfer(
+		ctx, h.wallet, sent.transfer, sent.finalPSBT,
+	)
+	require.NoError(t, err)
+	h.chain.mine(t)
+	h.waitTransfer(sent.txid, TransferConfirmed)
+
+	exported, err := h.client.ExportProof(
+		ctx, minted.ref, sent.recipient.PubKey, nil,
+	)
+	require.NoError(t, err)
+	file, err := proof.DecodeFile(exported.RawProofFile)
+	require.NoError(t, err)
+	tip, err := file.LastProof()
+	require.NoError(t, err)
+	require.NotNil(t, tip.RootLocatorProof)
+	tip.RootLocatorProof = nil
+	require.NoError(t, file.ReplaceLastProof(*tip))
+	var stripped bytes.Buffer
+	require.NoError(t, file.Encode(&stripped))
+
+	// Regtest has no activation height.
+	verified, err := h.client.VerifyProof(ctx, stripped.Bytes())
+	require.NoError(t, err)
+	require.True(t, verified.Valid)
+
+	h.activationHeight = 1
+	h.restart()
+
+	verified, err = h.client.VerifyProof(ctx, exported.RawProofFile)
+	require.NoError(t, err)
+	require.True(t, verified.Valid)
+
+	verified, err = h.client.VerifyProof(ctx, stripped.Bytes())
+	require.NoError(t, err)
+	require.False(t, verified.Valid)
 }
 
 // TestTransferSpendsTweakedOutput sends an asset to a script key tweaked

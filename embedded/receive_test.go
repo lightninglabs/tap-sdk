@@ -359,6 +359,19 @@ func TestReceiveFailures(t *testing.T) {
 		},
 		errText: "commits to a script the address does not name",
 	}, {
+		// A spend of the output needs the asset the proofs leave out.
+		name: "undisclosed asset",
+		pay: func(_, sender *testHarness, minted *mintedAsset,
+			addr *tapsdk.Address) *addressSend {
+
+			return sender.payAddress(
+				addr.Encoded, minted, 600, anchorPlan{
+					coAnchored: sender.receive("other"),
+				},
+			)
+		},
+		errText: "commits to assets the proofs do not disclose",
+	}, {
 		name: "another amount",
 		pay: func(_, sender *testHarness, minted *mintedAsset,
 			addr *tapsdk.Address) *addressSend {
