@@ -76,7 +76,13 @@ func (s *walletServer) VerifyProof(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	decodedProof, err := s.engine.marshalProof(ctx, lastProof, false, false)
+	meta, err := issuanceMeta(proofFile, lastProof)
+	if err != nil {
+		return nil, err
+	}
+	decodedProof, err := s.engine.marshalProof(
+		ctx, lastProof, meta, false, false,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to marshal proof: %w", err)
 	}
@@ -104,7 +110,8 @@ func (s *walletServer) DecodeProof(ctx context.Context,
 		}
 
 		rpcProof, err = s.engine.marshalProof(
-			ctx, p, req.WithPrevWitnesses, req.WithMetaReveal,
+			ctx, p, p.MetaReveal, req.WithPrevWitnesses,
+			req.WithMetaReveal,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("unable to marshal proof: %w",
@@ -137,9 +144,13 @@ func (s *walletServer) DecodeProof(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
+		meta, err := issuanceMeta(proofFile, p)
+		if err != nil {
+			return nil, err
+		}
 
 		rpcProof, err = s.engine.marshalProof(
-			ctx, p, req.WithPrevWitnesses, req.WithMetaReveal,
+			ctx, p, meta, req.WithPrevWitnesses, req.WithMetaReveal,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("unable to marshal proof: %w",
@@ -548,8 +559,12 @@ func (s *walletServer) RegisterTransfer(ctx context.Context,
 	if err != nil {
 		return nil, fmt.Errorf("error getting last proof: %w", err)
 	}
+	meta, err := issuanceMeta(proofFile, lastProof)
+	if err != nil {
+		return nil, err
+	}
 
-	rpcAsset, err := s.engine.marshalProofAsset(ctx, lastProof, false)
+	rpcAsset, err := s.engine.marshalProofAsset(ctx, lastProof, meta, false)
 	if err != nil {
 		return nil, fmt.Errorf("unable to marshal chain asset: %w",
 			err)
@@ -615,6 +630,9 @@ type holding struct {
 	taprootAssetRoot []byte
 	proofFile        []byte
 	lastProof        *proof.Proof
+
+	// meta is the metadata the asset's issuance reveals, nil if none.
+	meta *proof.MetaReveal
 }
 
 // ownedAssets decodes the wallet's asset outputs, keeping those whose script
@@ -667,6 +685,10 @@ func (e *engine) decodeHolding(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	meta, err := issuanceMeta(proofFile, lastProof)
+	if err != nil {
+		return nil, err
+	}
 
 	chainAsset, err := e.chainAsset(ctx, lastProof)
 	if err != nil {
@@ -697,6 +719,7 @@ func (e *engine) decodeHolding(ctx context.Context,
 		taprootAssetRoot: assetRoot[:],
 		proofFile:        record.ProofFile,
 		lastProof:        lastProof,
+		meta:             meta,
 	}, nil
 }
 
@@ -732,7 +755,7 @@ func (e *engine) chainAsset(ctx context.Context,
 func (e *engine) marshalHolding(ctx context.Context,
 	h *holding) (*taprpc.Asset, error) {
 
-	decDisplay, err := decDisplayOption(h.lastProof.MetaReveal)
+	decDisplay, err := decDisplayOption(h.meta)
 	if err != nil {
 		return nil, err
 	}
@@ -742,15 +765,16 @@ func (e *engine) marshalHolding(ctx context.Context,
 	)
 }
 
-// marshalProofAsset converts the asset output of a proof to its RPC form.
+// marshalProofAsset converts the asset output of a proof to its RPC form,
+// with the metadata its issuance reveals.
 func (e *engine) marshalProofAsset(ctx context.Context, p *proof.Proof,
-	withWitness bool) (*taprpc.Asset, error) {
+	meta *proof.MetaReveal, withWitness bool) (*taprpc.Asset, error) {
 
 	chainAsset, err := e.chainAsset(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	decDisplay, err := decDisplayOption(p.MetaReveal)
+	decDisplay, err := decDisplayOption(meta)
 	if err != nil {
 		return nil, err
 	}
@@ -760,8 +784,25 @@ func (e *engine) marshalProofAsset(ctx context.Context, p *proof.Proof,
 	)
 }
 
+// issuanceMeta returns the metadata the issuance of p's asset reveals, read
+// from the first proof of the file p belongs to. Only an issuance proof
+// carries metadata, and the engine stores no other copy.
+func issuanceMeta(f *proof.File, p *proof.Proof) (*proof.MetaReveal, error) {
+	first, err := f.ProofAt(0)
+	if err != nil {
+		return nil, fmt.Errorf("unable to decode issuance proof: %w",
+			err)
+	}
+
+	meta := first.MetaReveal
+	if meta == nil || meta.MetaHash() != p.Asset.Genesis.MetaHash {
+		return nil, nil
+	}
+
+	return meta, nil
+}
+
 // decDisplayOption returns the decimal display of revealed asset metadata.
-// The engine keeps no metadata, so a proof without a reveal has none.
 func decDisplayOption(meta *proof.MetaReveal) (fn.Option[uint32], error) {
 	if meta == nil {
 		return fn.None[uint32](), nil
@@ -770,9 +811,11 @@ func decDisplayOption(meta *proof.MetaReveal) (fn.Option[uint32], error) {
 	return meta.DecDisplayOption()
 }
 
-// marshalProof turns a proof into an RPC DecodedProof.
+// marshalProof turns a proof into an RPC DecodedProof. The metadata is what
+// the issuance of the proof's asset reveals.
 func (e *engine) marshalProof(ctx context.Context, p *proof.Proof,
-	withPrevWitnesses, withMetaReveal bool) (*taprpc.DecodedProof, error) {
+	meta *proof.MetaReveal, withPrevWitnesses,
+	withMetaReveal bool) (*taprpc.DecodedProof, error) {
 
 	var txMerkleProofBuf bytes.Buffer
 	if err := p.TxMerkleProof.Encode(&txMerkleProofBuf); err != nil {
@@ -822,18 +865,18 @@ func (e *engine) marshalProof(ctx context.Context, p *proof.Proof,
 		}
 	}
 
-	rpcAsset, err := e.marshalProofAsset(ctx, p, withPrevWitnesses)
+	rpcAsset, err := e.marshalProofAsset(ctx, p, meta, withPrevWitnesses)
 	if err != nil {
 		return nil, fmt.Errorf("unable to marshal chain asset: %w",
 			err)
 	}
 
 	var rpcMeta *taprpc.AssetMeta
-	if withMetaReveal && p.MetaReveal != nil {
+	if withMetaReveal && meta != nil {
 		rpcMeta = &taprpc.AssetMeta{
-			Data:     p.MetaReveal.Data,
-			Type:     taprpc.AssetMetaType(p.MetaReveal.Type),
-			MetaHash: fn.ByteSlice(p.MetaReveal.MetaHash()),
+			Data:     meta.Data,
+			Type:     taprpc.AssetMetaType(meta.Type),
+			MetaHash: fn.ByteSlice(meta.MetaHash()),
 		}
 	}
 

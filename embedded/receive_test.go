@@ -15,6 +15,7 @@ import (
 	"github.com/lightninglabs/tap-sdk/customanchor"
 	"github.com/lightninglabs/taproot-assets/asset"
 	"github.com/lightninglabs/taproot-assets/proof"
+	"github.com/lightninglabs/taproot-assets/taprpc"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/stretchr/testify/require"
 )
@@ -134,6 +135,81 @@ func TestReceiveAtAddress(t *testing.T) {
 			h.chain.mine(t)
 			h.waitTransfer(spend.txid, TransferConfirmed)
 			require.EqualValues(t, 350, h.ownedUnits())
+		})
+	}
+}
+
+// TestReceivedAssetMetadata checks that a received output and the change of
+// its sender report the name and the decimal display of their issuance, whose
+// proof is the first of their files and the only one revealing metadata.
+func TestReceivedAssetMetadata(t *testing.T) {
+	tests := []struct {
+		name      string
+		groupPriv *btcec.PrivateKey
+	}{{
+		name: "asset ID",
+	}, {
+		name:      "group key",
+		groupPriv: newTestKeyRing(4).privKey(1, 0),
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAddressHarness(t, testCourier)
+			sender := h.peer(2)
+			ctx := t.Context()
+
+			meta := &proof.MetaReveal{
+				Type: proof.MetaOpaque,
+				Data: []byte("US dollar"),
+			}
+			require.NoError(t, meta.SetDecDisplay(2))
+			sender.metas = map[string]*proof.MetaReveal{
+				"usd": meta,
+			}
+
+			minted, addr := h.newReceivingAddress(
+				sender, "usd", tc.groupPriv,
+			)
+			send := sender.payAddress(addr.Encoded, minted, 600)
+			h.courier.deliver(t, send)
+			require.NoError(t, h.client.SyncReceives(ctx))
+
+			tip, err := send.file.LastProof()
+			require.NoError(t, err)
+			require.Nil(t, tip.MetaReveal)
+
+			blockTime := tip.BlockHeader.Timestamp.Unix()
+			for _, wallet := range []*testHarness{h, sender} {
+				records, err := wallet.client.ListAssetRecords(
+					ctx, &tapsdk.ListAssetsRequest{},
+				)
+				require.NoError(t, err)
+				require.Len(t, records, 1)
+
+				record := records[0]
+				require.Equal(t, "usd", record.Genesis.Tag)
+				require.EqualValues(t, 2, record.DecimalDisplay)
+				require.Equal(
+					t, blockTime,
+					record.AnchorBlockTimestamp,
+				)
+			}
+
+			// A decoded proof of the file carries the metadata of
+			// the issuance as well.
+			server := &walletServer{engine: h.client.engine}
+			decoded, err := server.DecodeProof(
+				ctx, &taprpc.DecodeProofRequest{
+					RawProof:       send.proofFile,
+					WithMetaReveal: true,
+				},
+			)
+			require.NoError(t, err)
+			rpcProof := decoded.DecodedProof
+			require.Equal(t, meta.Data, rpcProof.MetaReveal.Data)
+			decDisplay := rpcProof.Asset.DecimalDisplay
+			require.EqualValues(t, 2, decDisplay.DecimalDisplay)
 		})
 	}
 }
