@@ -49,6 +49,12 @@ type jsonAsset struct {
 	ScriptKey        string           `json:"script_key"`
 	AssetGroup       *jsonAssetGroup  `json:"asset_group"`
 	ChainAnchor      *jsonChainAnchor `json:"chain_anchor"`
+	DecimalDisplay   *jsonDecDisplay  `json:"decimal_display"`
+}
+
+// jsonDecDisplay is the JSON shape of taprpc.DecimalDisplay.
+type jsonDecDisplay struct {
+	DecimalDisplay uint32 `json:"decimal_display"`
 }
 
 // jsonListAssetsResponse is the JSON shape of taprpc.ListAssetResponse.
@@ -201,6 +207,7 @@ type jsonUnpackProofFileResponse struct {
 // context.
 type jsonChainAnchor struct {
 	AnchorOutpoint string `json:"anchor_outpoint"`
+	BlockTimestamp string `json:"block_timestamp"`
 }
 
 // jsonPrevWitness is the JSON shape of taprpc.PrevWitness.

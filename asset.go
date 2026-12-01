@@ -126,6 +126,15 @@ type AssetRecord struct {
 	// Use it when exporting proofs for a reused script key.
 	AnchorOutpoint *Outpoint
 
+	// AnchorBlockTimestamp is the Unix time of the block that confirms the
+	// anchor transaction, zero when the backend reports none.
+	AnchorBlockTimestamp int64
+
+	// DecimalDisplay is the number of decimal places a wallet shows for
+	// the amount, as the issuance metadata declares it. It is zero when
+	// the metadata declares none.
+	DecimalDisplay uint32
+
 	// AltLeaves are the auxiliary leaves.
 	AltLeaves []AltLeaf
 }

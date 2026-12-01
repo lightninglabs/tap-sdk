@@ -358,6 +358,12 @@ func unmarshalAsset(rpcAsset *taprpc.Asset) (*tapsdk.AssetRecord, error) {
 		}
 		asset.AnchorOutpoint = &point
 	}
+	if rpcAsset.ChainAnchor != nil {
+		asset.AnchorBlockTimestamp = rpcAsset.ChainAnchor.BlockTimestamp
+	}
+	if rpcAsset.DecimalDisplay != nil {
+		asset.DecimalDisplay = rpcAsset.DecimalDisplay.DecimalDisplay
+	}
 
 	// tapd keys every queryable map (ListBalances, ListAssetGroups,
 	// ListAssets filters) by the tweaked group key, so that's what
