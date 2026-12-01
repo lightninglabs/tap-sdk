@@ -423,6 +423,9 @@ type testHarness struct {
 
 	// sends counts the address sends of the wallet.
 	sends byte
+
+	// metas holds the metadata that the issuances under a tag reveal.
+	metas map[string]*proof.MetaReveal
 }
 
 // newTestHarness starts an embedded client with an empty store.
@@ -503,6 +506,17 @@ func testGenesis(tag string) asset.Genesis {
 	}
 }
 
+// genesis is testGenesis committing to the metadata of the issuances under
+// tag.
+func (h *testHarness) genesis(tag string) asset.Genesis {
+	genesis := testGenesis(tag)
+	if meta := h.metas[tag]; meta != nil {
+		genesis.MetaHash = meta.MetaHash()
+	}
+
+	return genesis
+}
+
 // mintTo issues units of a new asset to a script key in an anchor output
 // under an internal key, confirms the issuance and returns its proof file.
 func (h *testHarness) mintTo(scriptKey *tapsdk.ScriptKey,
@@ -540,7 +554,7 @@ func (h *testHarness) mintTranche(scriptKey *tapsdk.ScriptKey,
 	anchorKey, err := btcec.ParsePubKey(internalKey.PubKey[:])
 	require.NoError(h.t, err)
 
-	genesis := testGenesis(tag)
+	genesis := h.genesis(tag)
 	genesisPoint := genesis.FirstPrevOut
 
 	var groupKey *asset.GroupKey
@@ -551,7 +565,7 @@ func (h *testHarness) mintTranche(scriptKey *tapsdk.ScriptKey,
 		)
 		require.NoError(h.t, err)
 		groupKey, _ = asset.RandGroupKeyWithSigner(
-			h.t, groupPriv, testGenesis(anchorTag), ungrouped,
+			h.t, groupPriv, h.genesis(anchorTag), ungrouped,
 		)
 
 		// The issuance proof verifies as it is created.
@@ -580,6 +594,11 @@ func (h *testHarness) mintTranche(scriptKey *tapsdk.ScriptKey,
 
 	block, height := h.chain.mine(h.t, genesisTx)
 
+	metaReveals := make(map[asset.SerializedKey]*proof.MetaReveal)
+	if meta := h.metas[tag]; meta != nil {
+		metaReveals[asset.ToSerialized(scriptPubKey)] = meta
+	}
+
 	vCtx := h.client.engine.verifierCtx(h.t.Context())
 	vCtx.GroupAnchorVerifier = proof.MockGroupAnchorVerifier
 	if tag != anchorTag {
@@ -601,7 +620,7 @@ func (h *testHarness) mintTranche(scriptKey *tapsdk.ScriptKey,
 			TaprootAssetRoot: tapCommitment,
 		},
 		GenesisPoint: genesisPoint,
-	}, vCtx)
+	}, vCtx, proof.WithAssetMetaReveals(metaReveals))
 	require.NoError(h.t, err)
 
 	genesisProof := proofs[asset.ToSerialized(newAsset.ScriptKey.PubKey)]
