@@ -75,3 +75,46 @@ func TestUnmarshalAssetAnchorOutpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestUnmarshalAssetDisplay(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		anchor        *taprpc.AnchorInfo
+		decDisplay    *taprpc.DecimalDisplay
+		wantDisplay   uint32
+		wantTimestamp int64
+	}{
+		{name: "missing"},
+		{
+			name: "set",
+			anchor: &taprpc.AnchorInfo{
+				BlockTimestamp: 1_700_000_000,
+			},
+			decDisplay: &taprpc.DecimalDisplay{
+				DecimalDisplay: 6,
+			},
+			wantDisplay:   6,
+			wantTimestamp: 1_700_000_000,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			record, err := unmarshalAsset(&taprpc.Asset{
+				AssetGenesis: &taprpc.GenesisInfo{
+					GenesisPoint: zeroGenesisPoint,
+					AssetId:      testAssetID,
+				},
+				ScriptKey:      testPubKey,
+				ChainAnchor:    test.anchor,
+				DecimalDisplay: test.decDisplay,
+			})
+			require.NoError(t, err)
+			require.Equal(
+				t, test.wantDisplay, record.DecimalDisplay,
+			)
+			require.Equal(
+				t, test.wantTimestamp,
+				record.AnchorBlockTimestamp,
+			)
+		})
+	}
+}

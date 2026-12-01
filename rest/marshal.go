@@ -329,6 +329,18 @@ func unmarshalAsset(a *jsonAsset) (*tapsdk.AssetRecord, error) {
 		}
 		asset.AnchorOutpoint = &point
 	}
+	if a.ChainAnchor != nil {
+		asset.AnchorBlockTimestamp, err = parseInt64(
+			a.ChainAnchor.BlockTimestamp,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("invalid block timestamp: %w",
+				err)
+		}
+	}
+	if a.DecimalDisplay != nil {
+		asset.DecimalDisplay = a.DecimalDisplay.DecimalDisplay
+	}
 
 	// tapd keys every queryable map by the tweaked group key, so
 	// that's what AssetRef must encode.

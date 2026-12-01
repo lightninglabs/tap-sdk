@@ -3,6 +3,7 @@ package rest
 import (
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
 
@@ -84,6 +85,75 @@ func TestUnmarshalAssetAnchorOutpoint(t *testing.T) {
 				t,
 				0x01,
 				record.AnchorOutpoint.Txid[31],
+			)
+		})
+	}
+}
+
+func TestUnmarshalAssetDisplay(t *testing.T) {
+	hash := strings.Repeat("0123456789abcdef", 4)
+	for _, test := range []struct {
+		name          string
+		fields        map[string]any
+		wantDisplay   uint32
+		wantTimestamp int64
+		wantErr       string
+	}{
+		{name: "missing"},
+		{
+			name: "set",
+			fields: map[string]any{
+				"chain_anchor": map[string]any{
+					"block_timestamp": "1700000000",
+				},
+				"decimal_display": map[string]any{
+					"decimal_display": 6,
+				},
+			},
+			wantDisplay:   6,
+			wantTimestamp: 1_700_000_000,
+		},
+		{
+			name: "bad timestamp",
+			fields: map[string]any{
+				"chain_anchor": map[string]any{
+					"block_timestamp": "soon",
+				},
+			},
+			wantErr: "invalid block timestamp",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fields := map[string]any{
+				"asset_genesis": &jsonGenesisInfo{
+					GenesisPoint: hash + ":1",
+					AssetID: hex.EncodeToString(
+						restTestAssetID,
+					),
+					AssetType: "NORMAL",
+				},
+				"script_key": hex.EncodeToString(
+					restTestPubKey,
+				),
+			}
+			maps.Copy(fields, test.fields)
+			raw, err := json.Marshal(fields)
+			require.NoError(t, err)
+
+			var asset jsonAsset
+			require.NoError(t, json.Unmarshal(raw, &asset))
+			record, err := unmarshalAsset(&asset)
+			if test.wantErr != "" {
+				require.ErrorContains(t, err, test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(
+				t, test.wantDisplay, record.DecimalDisplay,
+			)
+			require.Equal(
+				t, test.wantTimestamp,
+				record.AnchorBlockTimestamp,
 			)
 		})
 	}
