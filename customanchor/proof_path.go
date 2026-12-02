@@ -143,19 +143,41 @@ type ConfirmedProofVerifier interface {
 func DeriveConfirmedProofInventory(
 	proofFile []byte) (*ConfirmedProofVerification, error) {
 
-	if len(proofFile) > ProofPathMaxConfirmedProofSize {
+	return DeriveConfirmedAnchorInventory([][]byte{proofFile})
+}
+
+// DeriveConfirmedAnchorInventory derives the anchor inventory of a set of
+// confirmed proof files that share one anchor output. Rebuilding the anchor's
+// Taproot output script from the supplied tips and their disclosed alternate
+// leaves proves that the anchor holds those assets and no passive assets. It
+// does not verify the proof chains.
+func DeriveConfirmedAnchorInventory(
+	proofFiles [][]byte) (*ConfirmedProofVerification, error) {
+
+	if len(proofFiles) == 0 {
 		return nil, fmt.Errorf(
-			"%w: confirmed proof exceeds %d bytes",
+			"%w: at least one confirmed proof file is required",
 			ErrProofPathInvalid,
-			ProofPathMaxConfirmedProofSize,
 		)
 	}
 
-	tip, err := decodeAssetProofPathBase(proofFile)
-	if err != nil {
-		return nil, err
+	tips := make([]*proof.Proof, len(proofFiles))
+	for idx, proofFile := range proofFiles {
+		if len(proofFile) > ProofPathMaxConfirmedProofSize {
+			return nil, fmt.Errorf(
+				"%w: confirmed proof %d exceeds %d bytes",
+				ErrProofPathInvalid, idx,
+				ProofPathMaxConfirmedProofSize,
+			)
+		}
+
+		tip, err := decodeAssetProofPathBase(proofFile)
+		if err != nil {
+			return nil, err
+		}
+		tips[idx] = tip
 	}
-	if err := verifyAssetProofPathIsolatedOutput(tip); err != nil {
+	if err := verifyAnchorOutputAssets(tips); err != nil {
 		return nil, err
 	}
 
@@ -658,14 +680,72 @@ func (p *ProofPath) unmarshalBinaryAt(encoded []byte, depth int) error {
 	return nil
 }
 
-// Verify fully verifies the confirmed base through verifier, then locally
+// Verify fully verifies the confirmed base through verifier (requiring the
+// verifier to report complete, passive-free anchor inventory), then locally
 // chains every unconfirmed proof while skipping only block inclusion checks.
 // Co-input paths are resolved recursively with the same engine before the
-// step that merges them.
+// step that merges them. For unconfirmed paths, tip anchor isolation is
+// enforced against the single tip output; for multi-leaf anchors, use
+// VerifyAnchorProofPaths.
 func (p *ProofPath) Verify(ctx context.Context,
 	verifier ConfirmedProofVerifier) (*ProofPathSummary, error) {
 
 	return p.verify(ctx, verifier, make(spentOutpoints))
+}
+
+// VerifyAnchorProofPaths verifies every proof path whose tip resides in the
+// same anchor output, then checks that the supplied tips account for every
+// asset committed in that anchor output. Intermediate ancestor transitions and
+// spent confirmed bases may carry sibling issuances; tip isolation is enforced
+// unconditionally over the complete tip set by rebuilding the anchor output
+// commitment.
+func VerifyAnchorProofPaths(ctx context.Context, paths []*ProofPath,
+	verifier ConfirmedProofVerifier) ([]*ProofPathSummary, error) {
+
+	if len(paths) == 0 {
+		return nil, fmt.Errorf(
+			"%w: at least one proof path is required",
+			ErrProofPathInvalid,
+		)
+	}
+
+	spent := make(spentOutpoints)
+	summaries := make([]*ProofPathSummary, len(paths))
+	tips := make([]*proof.Proof, len(paths))
+	var anchorOutpoint wire.OutPoint
+	for idx, path := range paths {
+		if path == nil {
+			return nil, fmt.Errorf(
+				"%w: proof path %d is required",
+				ErrProofPathInvalid, idx,
+			)
+		}
+		summary, tip, err := path.verifyUnisolated(
+			ctx, verifier, spent, false,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("proof path %d: %w", idx, err)
+		}
+		if idx == 0 {
+			anchorOutpoint = tip.OutPoint()
+		} else if tip.OutPoint() != anchorOutpoint {
+			return nil, fmt.Errorf(
+				"%w: proof path %d anchor %v does not match %v",
+				ErrProofPathInvalid, idx, tip.OutPoint(),
+				anchorOutpoint,
+			)
+		}
+		summaries[idx] = summary
+		tips[idx] = tip
+	}
+
+	if err := verifyAnchorOutputAssets(tips); err != nil {
+		return nil, fmt.Errorf(
+			"verify tip anchor isolation: %w", err,
+		)
+	}
+
+	return summaries, nil
 }
 
 // verify is Verify with the outpoints that other paths of the same spend
@@ -674,11 +754,42 @@ func (p *ProofPath) verify(ctx context.Context,
 	verifier ConfirmedProofVerifier,
 	spent spentOutpoints) (*ProofPathSummary, error) {
 
-	if err := p.Validate(); err != nil {
+	summary, finalProof, err := p.verifyUnisolated(
+		ctx, verifier, spent, true,
+	)
+	if err != nil {
 		return nil, err
 	}
+	if len(p.Steps) > 0 {
+		if err := verifyAnchorOutputAssets(
+			[]*proof.Proof{finalProof},
+		); err != nil {
+			return nil, fmt.Errorf(
+				"verify unconfirmed step %d isolation: %w",
+				len(p.Steps)-1, err,
+			)
+		}
+	}
+
+	return summary, nil
+}
+
+// verifyUnisolated validates and verifies the confirmed base and every
+// unconfirmed transition step without asserting single-leaf isolation at the
+// tip. When requireBaseInventory is false, the caller enforces tip anchor
+// completeness directly via verifyAnchorOutputAssets so spent confirmed bases
+// that shared an anchor with sibling issuances do not need single-leaf base
+// inventory assertions.
+func (p *ProofPath) verifyUnisolated(ctx context.Context,
+	verifier ConfirmedProofVerifier,
+	spent spentOutpoints,
+	requireBaseInventory bool) (*ProofPathSummary, *proof.Proof, error) {
+
+	if err := p.Validate(); err != nil {
+		return nil, nil, err
+	}
 	if verifier == nil {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"%w: confirmed proof verifier is required",
 			ErrProofPathInvalid,
 		)
@@ -688,7 +799,7 @@ func (p *ProofPath) verify(ctx context.Context,
 		var ok bool
 		unconfirmedVerifier, ok = verifier.(UnconfirmedAnchorVerifier)
 		if !ok {
-			return nil, fmt.Errorf(
+			return nil, nil, fmt.Errorf(
 				"%w: verifier extension is required",
 				ErrProofPathUnconfirmedAnchor,
 			)
@@ -697,18 +808,19 @@ func (p *ProofPath) verify(ctx context.Context,
 
 	finalProof, err := p.verifyChain(
 		ctx, verifier, unconfirmedVerifier, spent,
+		requireBaseInventory,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	derived, err := summarizeAssetProof(finalProof)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	contentID, err := p.ContentID()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	baseProofID := sha256.Sum256(p.ConfirmedBaseProof)
 
@@ -723,7 +835,7 @@ func (p *ProofPath) verify(ctx context.Context,
 		ScriptKey:            derived.scriptKey,
 		AnchorOutpoint:       derived.anchorOutpoint,
 		AnchorValueSat:       derived.anchorValueSat,
-	}, nil
+	}, finalProof, nil
 }
 
 // verifyChain is the verification engine for one path. The confirmed base is
@@ -736,7 +848,8 @@ func (p *ProofPath) verify(ctx context.Context,
 func (p *ProofPath) verifyChain(ctx context.Context,
 	verifier ConfirmedProofVerifier,
 	unconfirmedVerifier UnconfirmedAnchorVerifier,
-	spent spentOutpoints) (*proof.Proof, error) {
+	spent spentOutpoints,
+	requireBaseInventory bool) (*proof.Proof, error) {
 
 	verification, err := verifier.VerifyConfirmedProof(
 		ctx, cloneBytes(p.ConfirmedBaseProof),
@@ -744,12 +857,19 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 	if err != nil {
 		return nil, fmt.Errorf("verify confirmed base proof: %w", err)
 	}
-	if verification == nil ||
-		!verification.AnchorAssetInventoryComplete {
+	if requireBaseInventory {
+		if verification == nil ||
+			!verification.AnchorAssetInventoryComplete {
 
-		return nil, ErrProofPathUnknownPassiveAssets
-	}
-	if verification.PassiveAssetCount != 0 {
+			return nil, ErrProofPathUnknownPassiveAssets
+		}
+		if verification.PassiveAssetCount != 0 {
+			return nil, fmt.Errorf(
+				"%w: %d", ErrProofPathPassiveAssets,
+				verification.PassiveAssetCount,
+			)
+		}
+	} else if verification != nil && verification.PassiveAssetCount != 0 {
 		return nil, fmt.Errorf(
 			"%w: %d", ErrProofPathPassiveAssets,
 			verification.PassiveAssetCount,
@@ -793,6 +913,7 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 		for j, coPath := range coPaths {
 			coTip, err := coPath.verifyChain(
 				ctx, verifier, unconfirmedVerifier, spent,
+				requireBaseInventory,
 			)
 			if err != nil {
 				return nil, fmt.Errorf(
@@ -928,12 +1049,6 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 		if err != nil {
 			return nil, fmt.Errorf(
 				"verify unconfirmed step %d: %w", i, err,
-			)
-		}
-		if err := verifyAssetProofPathIsolatedOutput(transition); err != nil {
-			return nil, fmt.Errorf(
-				"verify unconfirmed step %d isolation: %w", i,
-				err,
 			)
 		}
 		finalProof = transition
@@ -1573,91 +1688,211 @@ func (assetProofPathChainLookupGen) GenProofChainLookup(
 	return assetProofPathChainLookup{}, nil
 }
 
-func verifyAssetProofPathIsolatedOutput(transition *proof.Proof) error {
-	if transition == nil ||
-		transition.InclusionProof.CommitmentProof == nil {
-
+func verifyAnchorOutputAssets(tips []*proof.Proof) error {
+	if len(tips) == 0 {
 		return fmt.Errorf(
-			"%w: missing inclusion commitment proof",
-			ErrProofPathInvalid,
-		)
-	}
-	if transition.InclusionProof.InternalKey == nil {
-		return fmt.Errorf(
-			"%w: missing anchor internal key",
+			"%w: at least one anchor proof is required",
 			ErrProofPathInvalid,
 		)
 	}
 
-	// Split commitment proofs aren't part of the asset leaf committed in
-	// the selected output. Removing it mirrors the commitment constructor
-	// while retaining the root asset and its witness in the proof itself.
-	committedAsset := transition.Asset.Copy()
-	if committedAsset.HasSplitCommitmentWitness() {
-		committedAsset.PrevWitnesses[0].SplitCommitment = nil
+	type committedLeafKey struct {
+		tapKey   [32]byte
+		assetKey [32]byte
 	}
-	assetCommitment, err := commitment.NewAssetCommitment(committedAsset)
-	if err != nil {
-		return fmt.Errorf("rebuild asset commitment: %w", err)
+
+	var (
+		firstOutpoint   wire.OutPoint
+		firstVersion    commitment.TapCommitmentVersion
+		firstInternal   *btcec.PublicKey
+		firstSibling    *chainhash.Hash
+		actualScript    []byte
+		committedAssets = make([]*asset.Asset, 0, len(tips))
+		seenLeaves      = make(map[committedLeafKey]struct{}, len(tips))
+		altLeaves       []asset.AltLeaf[asset.Asset]
+		seenAltLeaves   = make(map[[32]byte][]byte)
+	)
+
+	for idx, transition := range tips {
+		if transition == nil ||
+			transition.InclusionProof.CommitmentProof == nil {
+
+			return fmt.Errorf(
+				"%w: missing inclusion commitment proof",
+				ErrProofPathInvalid,
+			)
+		}
+		if transition.InclusionProof.InternalKey == nil {
+			return fmt.Errorf(
+				"%w: missing anchor internal key",
+				ErrProofPathInvalid,
+			)
+		}
+		outputIndex := transition.InclusionProof.OutputIndex
+		if outputIndex >= uint32(len(transition.AnchorTx.TxOut)) {
+			return fmt.Errorf(
+				"%w: anchor output index %d is out of range",
+				ErrProofPathInvalid, outputIndex,
+			)
+		}
+		anchorOutput := transition.AnchorTx.TxOut[outputIndex]
+		if anchorOutput == nil {
+			return fmt.Errorf(
+				"%w: anchor output %d is nil",
+				ErrProofPathInvalid, outputIndex,
+			)
+		}
+
+		var siblingHash *chainhash.Hash
+		sibling := transition.InclusionProof.CommitmentProof.
+			TapSiblingPreimage
+		if sibling != nil {
+			tapHash, err := sibling.TapHash()
+			if err != nil {
+				return fmt.Errorf(
+					"derive tapscript sibling hash: %w",
+					err,
+				)
+			}
+			siblingHash = tapHash
+		}
+
+		version := transition.InclusionProof.CommitmentProof.
+			TaprootAssetProof.Version
+		outpoint := transition.OutPoint()
+		if idx == 0 {
+			firstOutpoint = outpoint
+			firstVersion = version
+			firstInternal = transition.InclusionProof.InternalKey
+			firstSibling = siblingHash
+			actualScript = anchorOutput.PkScript
+		} else {
+			if outpoint != firstOutpoint {
+				return fmt.Errorf(
+					"%w: proof %d anchor %v does not "+
+						"match %v",
+					ErrProofPathInvalid, idx, outpoint,
+					firstOutpoint,
+				)
+			}
+			if version != firstVersion {
+				return fmt.Errorf(
+					"%w: proof %d commitment version %d "+
+						"does not match %d",
+					ErrProofPathInvalid, idx, version,
+					firstVersion,
+				)
+			}
+			if !transition.InclusionProof.InternalKey.IsEqual(
+				firstInternal,
+			) {
+				return fmt.Errorf(
+					"%w: proof %d internal key mismatch",
+					ErrProofPathInvalid, idx,
+				)
+			}
+			if (siblingHash == nil) != (firstSibling == nil) ||
+				(siblingHash != nil &&
+					*siblingHash != *firstSibling) {
+
+				return fmt.Errorf(
+					"%w: proof %d tapscript sibling "+
+						"mismatch",
+					ErrProofPathInvalid, idx,
+				)
+			}
+			if !bytes.Equal(anchorOutput.PkScript, actualScript) {
+				return fmt.Errorf(
+					"%w: proof %d anchor script mismatch",
+					ErrProofPathInvalid, idx,
+				)
+			}
+		}
+
+		// Split commitment proofs aren't part of the asset leaf
+		// committed in the selected output. Removing it mirrors the
+		// commitment constructor while retaining the root asset and its
+		// witness in the proof itself.
+		committedAsset := transition.Asset.Copy()
+		if committedAsset.HasSplitCommitmentWitness() {
+			committedAsset.PrevWitnesses[0].SplitCommitment = nil
+		}
+		leafKey := committedLeafKey{
+			tapKey:   committedAsset.TapCommitmentKey(),
+			assetKey: committedAsset.AssetCommitmentKey(),
+		}
+		if _, ok := seenLeaves[leafKey]; ok {
+			return fmt.Errorf(
+				"%w: duplicate asset leaf at proof %d",
+				ErrProofPathInvalid, idx,
+			)
+		}
+		seenLeaves[leafKey] = struct{}{}
+		committedAssets = append(committedAssets, committedAsset)
+
+		for _, altLeaf := range transition.AltLeaves {
+			altKey := altLeaf.AssetCommitmentKey()
+			var leafBuf bytes.Buffer
+			if err := altLeaf.EncodeAltLeaf(&leafBuf); err != nil {
+				return fmt.Errorf(
+					"encode alternate leaf %x: %w",
+					altKey[:], err,
+				)
+			}
+			encoded := leafBuf.Bytes()
+			if prev, ok := seenAltLeaves[altKey]; ok {
+				if !bytes.Equal(prev, encoded) {
+					return fmt.Errorf(
+						"%w: conflicting alternate "+
+							"leaf %x at proof %d",
+						ErrProofPathInvalid, altKey[:],
+						idx,
+					)
+				}
+				continue
+			}
+			seenAltLeaves[altKey] = encoded
+			altLeaves = append(altLeaves, altLeaf)
+		}
 	}
-	commitmentVersion := transition.InclusionProof.CommitmentProof.
-		TaprootAssetProof.Version
-	tapCommitment, err := commitment.NewTapCommitment(
-		&commitmentVersion, assetCommitment,
+
+	tapCommitment, err := commitment.FromAssets(
+		&firstVersion, committedAssets...,
 	)
 	if err != nil {
 		return fmt.Errorf("rebuild tap commitment: %w", err)
 	}
 
-	// Every allowed non-asset leaf must be disclosed in the proof. Adding
+	// Every allowed non-asset leaf must be disclosed in the proofs. Adding
 	// exactly those leaves makes the output script comparison a proof of
 	// absence for undisclosed live or passive assets.
-	if err := asset.ValidAltLeaves(transition.AltLeaves); err != nil {
+	if err := asset.ValidAltLeaves(altLeaves); err != nil {
 		return fmt.Errorf("validate alternate leaves: %w", err)
 	}
-	if err := tapCommitment.MergeAltLeaves(
-		transition.AltLeaves,
-	); err != nil {
+	if err := tapCommitment.MergeAltLeaves(altLeaves); err != nil {
 		return fmt.Errorf("merge alternate leaves: %w", err)
 	}
 
-	var siblingHash *chainhash.Hash
-	sibling := transition.InclusionProof.CommitmentProof.
-		TapSiblingPreimage
-	if sibling != nil {
-		tapHash, err := sibling.TapHash()
-		if err != nil {
-			return fmt.Errorf("derive tapscript sibling hash: %w", err)
-		}
-		siblingHash = tapHash
-	}
-	tapscriptRoot := tapCommitment.TapscriptRoot(siblingHash)
+	tapscriptRoot := tapCommitment.TapscriptRoot(firstSibling)
 	outputKey := txscript.ComputeTaprootOutputKey(
-		transition.InclusionProof.InternalKey, tapscriptRoot[:],
+		firstInternal, tapscriptRoot[:],
 	)
 	expectedScript, err := txscript.PayToTaprootScript(outputKey)
 	if err != nil {
 		return fmt.Errorf("derive isolated anchor output: %w", err)
 	}
-
-	outputIndex := transition.InclusionProof.OutputIndex
-	if outputIndex >= uint32(len(transition.AnchorTx.TxOut)) {
-		return fmt.Errorf(
-			"%w: anchor output index %d is out of range",
-			ErrProofPathInvalid, outputIndex,
-		)
-	}
-	anchorOutput := transition.AnchorTx.TxOut[outputIndex]
-	if anchorOutput == nil {
-		return fmt.Errorf(
-			"%w: anchor output %d is nil", ErrProofPathInvalid,
-			outputIndex,
-		)
-	}
-	actualScript := anchorOutput.PkScript
 	if !bytes.Equal(expectedScript, actualScript) {
+		if len(tips) == 1 {
+			return fmt.Errorf(
+				"%w: selected output is not an isolated "+
+					"asset commitment",
+				ErrProofPathPassiveAssets,
+			)
+		}
+
 		return fmt.Errorf(
-			"%w: selected output is not an isolated asset commitment",
+			"%w: selected output commits to assets outside the "+
+				"supplied proofs",
 			ErrProofPathPassiveAssets,
 		)
 	}

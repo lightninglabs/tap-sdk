@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -13,13 +14,17 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	tapsdk "github.com/lightninglabs/tap-sdk"
+	"github.com/lightninglabs/taproot-assets/address"
 	"github.com/lightninglabs/taproot-assets/asset"
 	"github.com/lightninglabs/taproot-assets/commitment"
 	"github.com/lightninglabs/taproot-assets/proof"
+	"github.com/lightninglabs/taproot-assets/tappsbt"
 	"github.com/lightninglabs/taproot-assets/tapscript"
+	"github.com/lightninglabs/taproot-assets/tapsend"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/stretchr/testify/require"
 )
@@ -1558,9 +1563,9 @@ func (chainOnlyProofVerifier) VerifyUnconfirmedAnchor(context.Context,
 	return nil
 }
 
-// newCoAnchoredAssetProofFile mints two assets into one anchor output and
-// returns the proof file of the first, which discloses only that asset.
-func newCoAnchoredAssetProofFile(t *testing.T) []byte {
+// newCoAnchoredAssetProofFiles mints two assets into one anchor output and
+// returns both proof files.
+func newCoAnchoredAssetProofFiles(t *testing.T) [][]byte {
 	t.Helper()
 
 	var genesisHash chainhash.Hash
@@ -1613,10 +1618,530 @@ func newCoAnchoredAssetProofFile(t *testing.T) []byte {
 	)
 	require.NoError(t, err)
 
+	files := make([][]byte, 0, len(assets))
+	for _, minted := range assets {
+		tip, ok := proofs[asset.ToSerialized(minted.ScriptKey.PubKey)]
+		require.True(t, ok)
+		proofFile, err := proof.EncodeAsProofFile(tip)
+		require.NoError(t, err)
+		files = append(files, proofFile)
+	}
+
+	return files
+}
+
+// newCoAnchoredAssetProofFile mints two assets into one anchor output and
+// returns the proof file of the first, which discloses only that asset.
+func newCoAnchoredAssetProofFile(t *testing.T) []byte {
+	t.Helper()
+
+	return newCoAnchoredAssetProofFiles(t)[0]
+}
+
+// TestDeriveConfirmedAnchorInventory verifies that multi-leaf confirmed anchor
+// inventory verification accepts the complete set of proofs sharing one anchor
+// output and rejects incomplete, duplicated, or mismatched sets.
+func TestDeriveConfirmedAnchorInventory(t *testing.T) {
+	t.Parallel()
+
+	coFiles := newCoAnchoredAssetProofFiles(t)
+	fixture := newAssetProofPathFixture(t)
+
+	complete := &ConfirmedProofVerification{
+		AnchorAssetInventoryComplete: true,
+	}
+
+	inv, err := DeriveConfirmedAnchorInventory(coFiles)
+	require.NoError(t, err)
+	require.Equal(t, complete, inv)
+
+	// Missing one leaf fails passive-asset isolation.
+	_, err = DeriveConfirmedAnchorInventory(coFiles[:1])
+	require.ErrorIs(t, err, ErrProofPathPassiveAssets)
+
+	// Empty list is rejected.
+	_, err = DeriveConfirmedAnchorInventory(nil)
+	require.ErrorIs(t, err, ErrProofPathInvalid)
+
+	// Duplicate leaf proof is rejected.
+	_, err = DeriveConfirmedAnchorInventory([][]byte{coFiles[0], coFiles[0]})
+	require.ErrorIs(t, err, ErrProofPathInvalid)
+
+	// Proofs from different anchor outpoints are rejected.
+	_, err = DeriveConfirmedAnchorInventory(
+		[][]byte{coFiles[0], fixture.baseProofFile},
+	)
+	require.ErrorIs(t, err, ErrProofPathInvalid)
+}
+
+// TestVerifyAnchorProofPathsSharedAnchor verifies that VerifyAnchorProofPaths
+// validates a multi-leaf unconfirmed anchor when all leaves are supplied,
+// rejects omission of a leaf at the tip, and allows a single-leaf child whose
+// intermediate ancestor held multiple leaves.
+func TestVerifyAnchorProofPathsSharedAnchor(t *testing.T) {
+	t.Parallel()
+
+	// Build two confirmed base proofs on separate anchors, then spend both
+	// into one shared unconfirmed anchor output (mirroring a multi-issuance
+	// batch output), and then spend just the first into an isolated child
+	// output (mirroring a single-issuance VTXO leaf).
+	baseFile1, baseProof1, key1 := newAssetProofPathBase(t)
+	baseFile2, baseProof2, key2 := newAssetProofPathBaseWithSeed(t, 11)
+
+	sharedInternal := testPrivateKey(t, 30)
+	childKey1 := testPrivateKey(t, 31)
+	childKey2 := testPrivateKey(t, 32)
+	leafKey1 := testPrivateKey(t, 33)
+
+	// Step 0: spend baseProof1 and baseProof2 into one shared output (idx 0).
+	buildSingleVPkt := func(in *proof.Proof, inKey *btcec.PrivateKey,
+		outKey *btcec.PublicKey, anchorInternal *btcec.PublicKey) *tappsbt.VPacket {
+
+		bip86SK := asset.NewScriptKeyBip86(keychain.KeyDescriptor{
+			PubKey: outKey,
+		})
+		alloc := &tapsend.Allocation{
+			Type:         tapsend.CommitAllocationToRemote,
+			OutputIndex:  0,
+			InternalKey:  anchorInternal,
+			GenScriptKey: tapsend.StaticScriptKeyGen(bip86SK),
+			Amount:       in.Asset.Amount,
+			AssetVersion: asset.V1,
+			BtcAmount:    1000,
+		}
+		pkts, err := tapsend.DistributeCoins(
+			[]*proof.Proof{in}, []*tapsend.Allocation{alloc},
+			&address.RegressionNetTap, true, tappsbt.V1,
+		)
+		require.NoError(t, err)
+		require.Len(t, pkts, 1)
+		require.NoError(t, tapsend.PrepareOutputAssets(t.Context(), pkts[0]))
+
+		// Sign key-path spend over the virtual transaction.
+		vOut := pkts[0].Outputs[0]
+		inAsset := in.Asset.Copy()
+		vTx, _, err := tapscript.VirtualTx(
+			vOut.Asset, commitment.InputSet{
+				pkts[0].Inputs[0].PrevID: inAsset,
+			},
+		)
+		require.NoError(t, err)
+		sigHash, err := tapscript.InputKeySpendSigHash(
+			vTx, inAsset, vOut.Asset, 0, txscript.SigHashDefault,
+		)
+		require.NoError(t, err)
+		sig, err := schnorr.Sign(
+			txscript.TweakTaprootPrivKey(*inKey, nil), sigHash,
+		)
+		require.NoError(t, err)
+		vOut.Asset.PrevWitnesses[0].TxWitness = wire.TxWitness{sig.Serialize()}
+
+		return pkts[0]
+	}
+
+	vPkt1 := buildSingleVPkt(baseProof1, key1, childKey1.PubKey(), sharedInternal.PubKey())
+	vPkt2 := buildSingleVPkt(baseProof2, key2, childKey2.PubKey(), sharedInternal.PubKey())
+
+	sharedTx := wire.NewMsgTx(2)
+	op1 := baseProof1.OutPoint()
+	op2 := baseProof2.OutPoint()
+	sharedTx.AddTxIn(wire.NewTxIn(&op1, nil, nil))
+	sharedTx.AddTxIn(wire.NewTxIn(&op2, nil, nil))
+	sharedTx.AddTxOut(wire.NewTxOut(1000, bytes.Clone(tapsend.GenesisDummyScript)))
+
+	sharedPkt, err := psbt.NewFromUnsignedTx(sharedTx)
+	require.NoError(t, err)
+	sharedPkt.Inputs[0].WitnessUtxo = baseProof1.AnchorTx.TxOut[baseProof1.InclusionProof.OutputIndex]
+	sharedPkt.Inputs[0].TaprootInternalKey = schnorr.SerializePubKey(baseProof1.InclusionProof.InternalKey)
+	sharedPkt.Inputs[1].WitnessUtxo = baseProof2.AnchorTx.TxOut[baseProof2.InclusionProof.OutputIndex]
+	sharedPkt.Inputs[1].TaprootInternalKey = schnorr.SerializePubKey(baseProof2.InclusionProof.InternalKey)
+	sharedPkt.Outputs[0].TaprootInternalKey = schnorr.SerializePubKey(sharedInternal.PubKey())
+
+	require.NoError(t, tapsend.ValidateAnchoredPackets(
+		sharedPkt, []*tappsbt.VPacket{vPkt1, vPkt2}, nil,
+	))
+	require.NoError(t, tapsend.CommitPackets(
+		sharedPkt, []*tappsbt.VPacket{vPkt1, vPkt2},
+	))
+
+	step0Proof1, err := vPkt1.Outputs[0].ProofSuffix.Bytes()
+	require.NoError(t, err)
+	step0Proof2, err := vPkt2.Outputs[0].ProofSuffix.Bytes()
+	require.NoError(t, err)
+
+	path1 := &ProofPath{
+		ConfirmedBaseProof: baseFile1,
+		Steps:              []ProofPathStep{{TransitionProof: step0Proof1}},
+	}
+	path2 := &ProofPath{
+		ConfirmedBaseProof: baseFile2,
+		Steps:              []ProofPathStep{{TransitionProof: step0Proof2}},
+	}
+
+	verifier := &testConfirmedProofVerifier{
+		result: &ConfirmedProofVerification{
+			AnchorAssetInventoryComplete: true,
+		},
+	}
+
+	// Verifying both paths together succeeds and proves the shared output
+	// holds only those two assets.
+	summaries, err := VerifyAnchorProofPaths(
+		t.Context(), []*ProofPath{path1, path2}, verifier,
+	)
+	require.NoError(t, err)
+	require.Len(t, summaries, 2)
+
+	// Verifying only one of the two paths against the shared tip fails with
+	// ErrProofPathPassiveAssets.
+	_, err = path1.Verify(t.Context(), verifier)
+	require.ErrorIs(t, err, ErrProofPathPassiveAssets)
+
+	// Step 1: spend only leaf 1 from the shared ancestor into an isolated
+	// output. Single-path Verify must succeed because intermediate ancestors
+	// may hold sibling leaves while the tip itself is isolated.
+	childInternal := testPrivateKey(t, 34)
+	step0Tip1 := vPkt1.Outputs[0].ProofSuffix
+	childVPkt := buildSingleVPkt(step0Tip1, childKey1, leafKey1.PubKey(), childInternal.PubKey())
+
+	sharedOutpoint := wire.OutPoint{Hash: sharedPkt.UnsignedTx.TxHash(), Index: 0}
+	childTx := wire.NewMsgTx(2)
+	childTx.AddTxIn(wire.NewTxIn(&sharedOutpoint, nil, nil))
+	childTx.AddTxOut(wire.NewTxOut(330, bytes.Clone(tapsend.GenesisDummyScript)))
+
+	childPkt, err := psbt.NewFromUnsignedTx(childTx)
+	require.NoError(t, err)
+	childPkt.Inputs[0].WitnessUtxo = sharedPkt.UnsignedTx.TxOut[0]
+	childPkt.Inputs[0].TaprootInternalKey = schnorr.SerializePubKey(sharedInternal.PubKey())
+	childPkt.Outputs[0].TaprootInternalKey = schnorr.SerializePubKey(childInternal.PubKey())
+
+	require.NoError(t, tapsend.CommitPackets(
+		childPkt, []*tappsbt.VPacket{childVPkt},
+	))
+	step1Proof, err := childVPkt.Outputs[0].ProofSuffix.Bytes()
+	require.NoError(t, err)
+
+	childPath := &ProofPath{
+		ConfirmedBaseProof: baseFile1,
+		Steps: []ProofPathStep{
+			{TransitionProof: step0Proof1},
+			{TransitionProof: step1Proof},
+		},
+	}
+	childSummary, err := childPath.Verify(t.Context(), verifier)
+	require.NoError(t, err)
+	require.Equal(t, uint16(2), childSummary.Depth)
+	require.EqualValues(t, 330, childSummary.AnchorValueSat)
+}
+
+func newAssetProofPathBaseWithSeed(t *testing.T, seed byte) (
+	[]byte, *proof.Proof, *btcec.PrivateKey) {
+
+	t.Helper()
+
+	var genesisHash chainhash.Hash
+	genesisHash[0] = seed
+	genesis := asset.Genesis{
+		FirstPrevOut: wire.OutPoint{
+			Hash:  genesisHash,
+			Index: 0,
+		},
+		Tag:         fmt.Sprintf("seed-%d", seed),
+		OutputIndex: 0,
+		Type:        asset.Normal,
+	}
+	scriptKey := testPrivateKey(t, seed+1)
+	internalKey := testPrivateKey(t, seed+2)
+	amount := uint64(100)
+	ver := commitment.TapCommitmentV2
+	tapCommitment, assets, err := commitment.Mint(
+		&ver, genesis, nil, &commitment.AssetDetails{
+			Version: asset.V1,
+			Type:    asset.Normal,
+			ScriptKey: keychain.KeyDescriptor{
+				PubKey: scriptKey.PubKey(),
+			},
+			Amount: &amount,
+		},
+	)
+	require.NoError(t, err)
+	require.Len(t, assets, 1)
+
+	anchorTx := assetProofPathAnchorTx(
+		t, genesis.FirstPrevOut, internalKey.PubKey(), tapCommitment,
+	)
+	proofs, err := proof.NewMintingBlobs(
+		&proof.MintParams{
+			BaseProofParams: proof.BaseProofParams{
+				Block:            assetProofPathBlock(anchorTx),
+				BlockHeight:      100,
+				Tx:               anchorTx,
+				TxIndex:          0,
+				OutputIndex:      0,
+				InternalKey:      internalKey.PubKey(),
+				TaprootAssetRoot: tapCommitment,
+			},
+			GenesisPoint: genesis.FirstPrevOut,
+		}, proof.MockVerifierCtx,
+		proof.WithGenOption(proof.WithVersion(proof.TransitionV1)),
+	)
+	require.NoError(t, err)
+
 	tip, ok := proofs[asset.ToSerialized(assets[0].ScriptKey.PubKey)]
 	require.True(t, ok)
 	proofFile, err := proof.EncodeAsProofFile(tip)
 	require.NoError(t, err)
 
-	return proofFile
+	return proofFile, tip, scriptKey
+}
+
+// TestDeriveUniqueScriptKey checks that DeriveUniqueScriptKey matches the
+// builder's uniqueScriptKeyGen output and rejects pre-tweaked external keys.
+func TestDeriveUniqueScriptKey(t *testing.T) {
+	t.Parallel()
+
+	rawPriv := testPrivateKey(t, 41)
+	rawPub := rawPriv.PubKey()
+	bip86Pub := txscript.ComputeTaprootKeyNoScript(rawPub)
+
+	rawKeyBytes, err := tapsdk.ParsePubKey(rawPub.SerializeCompressed())
+	require.NoError(t, err)
+	pubKeyBytes, err := tapsdk.ParsePubKey(bip86Pub.SerializeCompressed())
+	require.NoError(t, err)
+
+	base := tapsdk.ScriptKey{
+		PubKey: pubKeyBytes,
+		KeyDesc: tapsdk.KeyDescriptor{
+			RawKeyBytes: rawKeyBytes,
+		},
+	}
+
+	issuanceA := tapsdk.AssetID{0x11}
+	issuanceB := tapsdk.AssetID{0x22}
+
+	gotA, err := DeriveUniqueScriptKey(base, issuanceA)
+	require.NoError(t, err)
+	gotB, err := DeriveUniqueScriptKey(base, issuanceB)
+	require.NoError(t, err)
+	require.NotEqual(t, gotA, gotB)
+
+	// Must match uniqueScriptKeyGen used by resolveScriptKeyGen.
+	assetKey, err := tapAssetScriptKey(base)
+	require.NoError(t, err)
+	gen, err := uniqueScriptKeyGen(assetKey)
+	require.NoError(t, err)
+	expectedA, err := gen(asset.ID(issuanceA))
+	require.NoError(t, err)
+	expectedPubA, err := tapsdk.ParsePubKey(
+		expectedA.PubKey.SerializeCompressed(),
+	)
+	require.NoError(t, err)
+	require.Equal(t, expectedPubA, gotA)
+
+	// Pre-tweaked keys are rejected.
+	tweaked := base
+	tweaked.TapTweak = []byte{0x01}
+	_, err = DeriveUniqueScriptKey(tweaked, issuanceA)
+	require.ErrorContains(t, err, "pre-tweaked")
+}
+
+// TestVerifyAnchorProofPathsGroupedMultiIssuance builds a real two-issuance
+// grouped anchor (two distinct issuance IDs sharing one group key inside one
+// Taproot output) and verifies complete-set acceptance, subset/duplicate/
+// mismatch rejection, 0-step VerifyAnchorProofPaths isolation without a
+// complete-inventory verifier flag, and conflicting alt-leaf rejection.
+func TestVerifyAnchorProofPathsGroupedMultiIssuance(t *testing.T) {
+	t.Parallel()
+
+	groupPriv := testPrivateKey(t, 50)
+	firstPrevOut := wire.OutPoint{Hash: chainhash.Hash{0xaa}, Index: 0}
+	anchorGenesis := asset.Genesis{
+		FirstPrevOut: firstPrevOut,
+		Tag:          "group-tranche-61",
+		OutputIndex:  0,
+		Type:         asset.Normal,
+	}
+	makeGroupedAsset := func(seed byte, amount uint64) (
+		*asset.Asset, asset.GroupKeyReveal) {
+
+		gen := asset.Genesis{
+			FirstPrevOut: firstPrevOut,
+			Tag:          fmt.Sprintf("group-tranche-%d", seed),
+			OutputIndex:  0,
+			Type:         asset.Normal,
+		}
+		scriptPriv := testPrivateKey(t, seed+10)
+		sk := asset.NewScriptKeyBip86(keychain.KeyDescriptor{
+			PubKey: scriptPriv.PubKey(),
+		})
+		ungrouped, err := asset.New(
+			gen, amount, 0, 0, sk, nil,
+			asset.WithAssetVersion(asset.V1),
+		)
+		require.NoError(t, err)
+		groupKey, _ := asset.RandGroupKeyWithSigner(
+			t, groupPriv, anchorGenesis, ungrouped,
+		)
+		a, err := asset.New(
+			gen, amount, 0, 0, sk, groupKey,
+			asset.WithAssetVersion(asset.V1),
+		)
+		require.NoError(t, err)
+		var reveal asset.GroupKeyReveal
+		if gen == anchorGenesis {
+			reveal = asset.NewGroupKeyRevealV0(
+				asset.ToSerialized(groupPriv.PubKey()), nil,
+			)
+		}
+
+		return a, reveal
+	}
+
+	asset1, reveal1 := makeGroupedAsset(61, 400)
+	asset2, reveal2 := makeGroupedAsset(62, 600)
+	require.NotEqual(t, asset1.ID(), asset2.ID())
+	require.True(t, asset1.GroupKey.GroupPubKey.IsEqual(
+		&asset2.GroupKey.GroupPubKey,
+	))
+
+	ver := commitment.TapCommitmentV2
+	tapCommitment, err := commitment.FromAssets(&ver, asset1, asset2)
+	require.NoError(t, err)
+
+	internalKey := testPrivateKey(t, 63).PubKey()
+	anchorTx := assetProofPathAnchorTx(
+		t, firstPrevOut, internalKey, tapCommitment,
+	)
+
+	encodeLeafProof := func(a *asset.Asset,
+		reveal asset.GroupKeyReveal) ([]byte, *proof.Proof) {
+
+		_, proofCommitment, err := tapCommitment.Proof(
+			a.TapCommitmentKey(), a.AssetCommitmentKey(),
+		)
+		require.NoError(t, err)
+
+		gen := a.Genesis
+		p := &proof.Proof{
+			PrevOut:        anchorTx.TxIn[0].PreviousOutPoint,
+			BlockHeader:    assetProofPathBlock(anchorTx).Header,
+			BlockHeight:    100,
+			AnchorTx:       *anchorTx,
+			GenesisReveal:  &gen,
+			GroupKeyReveal: reveal,
+			TxMerkleProof: proof.TxMerkleProof{
+				Nodes: []chainhash.Hash{},
+				Bits:  []bool{},
+			},
+			Asset: *a,
+			InclusionProof: proof.TaprootProof{
+				OutputIndex: 0,
+				InternalKey: internalKey,
+				CommitmentProof: &proof.CommitmentProof{
+					Proof: *proofCommitment,
+				},
+			},
+		}
+		raw, err := proof.EncodeAsProofFile(p)
+		require.NoError(t, err)
+
+		return raw, p
+	}
+
+	proofFile1, tip1 := encodeLeafProof(asset1, reveal1)
+	proofFile2, tip2 := encodeLeafProof(asset2, reveal2)
+
+	// Full set succeeds; either strict subset fails with passive assets.
+	inv, err := DeriveConfirmedAnchorInventory(
+		[][]byte{proofFile1, proofFile2},
+	)
+	require.NoError(t, err)
+	require.True(t, inv.AnchorAssetInventoryComplete)
+	require.Zero(t, inv.PassiveAssetCount)
+
+	_, err = DeriveConfirmedProofInventory(proofFile1)
+	require.ErrorIs(t, err, ErrProofPathPassiveAssets)
+	_, err = DeriveConfirmedProofInventory(proofFile2)
+	require.ErrorIs(t, err, ErrProofPathPassiveAssets)
+
+	// Duplicate proof is rejected.
+	_, err = DeriveConfirmedAnchorInventory(
+		[][]byte{proofFile1, proofFile1},
+	)
+	require.ErrorIs(t, err, ErrProofPathInvalid)
+
+	// VerifyAnchorProofPaths succeeds for both leaves even when the
+	// verifier does not claim AnchorAssetInventoryComplete, and rejects
+	// a single 0-step subset with ErrProofPathPassiveAssets.
+	chainOnlyVerifier := &testConfirmedProofVerifier{
+		result: &ConfirmedProofVerification{},
+	}
+	summaries, err := VerifyAnchorProofPaths(
+		t.Context(),
+		[]*ProofPath{
+			{ConfirmedBaseProof: proofFile1},
+			{ConfirmedBaseProof: proofFile2},
+		},
+		chainOnlyVerifier,
+	)
+	require.NoError(t, err)
+	require.Len(t, summaries, 2)
+	require.True(t, summaries[0].AssetRef.Equivalent(summaries[1].AssetRef))
+	require.NotEqual(t, summaries[0].IssuanceID, summaries[1].IssuanceID)
+	require.EqualValues(t, 400, summaries[0].Amount)
+	require.EqualValues(t, 600, summaries[1].Amount)
+
+	// Single 0-step subset MUST fail even with a chain-only verifier.
+	_, err = VerifyAnchorProofPaths(
+		t.Context(),
+		[]*ProofPath{{ConfirmedBaseProof: proofFile1}},
+		chainOnlyVerifier,
+	)
+	require.ErrorIs(t, err, ErrProofPathPassiveAssets)
+
+	// Standalone ProofPath.Verify with a chain-only verifier fails closed
+	// with ErrProofPathUnknownPassiveAssets.
+	_, err = (&ProofPath{ConfirmedBaseProof: proofFile1}).Verify(
+		t.Context(), chainOnlyVerifier,
+	)
+	require.ErrorIs(t, err, ErrProofPathUnknownPassiveAssets)
+
+	// Mismatched anchor outpoints are rejected.
+	otherFile, _, _ := newAssetProofPathBaseWithSeed(t, 70)
+	_, err = VerifyAnchorProofPaths(
+		t.Context(),
+		[]*ProofPath{
+			{ConfirmedBaseProof: proofFile1},
+			{ConfirmedBaseProof: otherFile},
+		},
+		chainOnlyVerifier,
+	)
+	require.ErrorIs(t, err, ErrProofPathInvalid)
+
+	// Conflicting alternate leaves under the same key are rejected.
+	tip1Copy := *tip1
+	tip2Copy := *tip2
+	altKey := asset.NewScriptKeyBip86(keychain.KeyDescriptor{
+		PubKey: testPrivateKey(t, 75).PubKey(),
+	})
+	altGen := asset.Genesis{}
+	altAssetA, err := asset.New(altGen, 0, 0, 0, altKey, nil)
+	require.NoError(t, err)
+	altAssetA.PrevWitnesses = []asset.Witness{{
+		TxWitness: wire.TxWitness{{0x01}},
+	}}
+	altAssetB, err := asset.New(altGen, 0, 0, 0, altKey, nil)
+	require.NoError(t, err)
+	altAssetB.PrevWitnesses = []asset.Witness{{
+		TxWitness: wire.TxWitness{{0x02}},
+	}}
+	require.Equal(
+		t, altAssetA.AssetCommitmentKey(),
+		altAssetB.AssetCommitmentKey(),
+	)
+	tip1Copy.AltLeaves = asset.ToAltLeaves([]*asset.Asset{altAssetA})
+	tip2Copy.AltLeaves = asset.ToAltLeaves([]*asset.Asset{altAssetB})
+	err = verifyAnchorOutputAssets([]*proof.Proof{&tip1Copy, &tip2Copy})
+	require.ErrorIs(t, err, ErrProofPathInvalid)
+	require.ErrorContains(t, err, "conflicting alternate leaf")
 }

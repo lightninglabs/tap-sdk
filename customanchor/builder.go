@@ -561,6 +561,8 @@ func (b *TxBuilder) resolveInputs(ctx context.Context,
 	inputs := make([]customAnchorInputMaterial, len(req.Inputs))
 	seenPrevIDs := make(map[asset.PrevID]struct{}, len(req.Inputs))
 	spent := make(spentOutpoints)
+	pathTipsByAnchor := make(map[wire.OutPoint][]*proof.Proof)
+	var pathAnchorOrder []wire.OutPoint
 	for idx := range req.Inputs {
 		requested := req.Inputs[idx]
 		var (
@@ -575,28 +577,22 @@ func (b *TxBuilder) resolveInputs(ctx context.Context,
 					"verifier is required", idx)
 			}
 			var err error
-			pathSummary, err = requested.ProofPath.verify(
-				ctx, b.confirmedProofVerifier, spent,
+			pathSummary, lastProof, err = requested.ProofPath.verifyUnisolated(
+				ctx, b.confirmedProofVerifier, spent, false,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("verify input %d proof path: %w", idx,
 					err)
 			}
-			if len(requested.ProofPath.Steps) == 0 {
-				lastProof, err = decodeAssetProofPathBase(
-					requested.ProofPath.ConfirmedBaseProof,
-				)
-			} else {
-				tip := len(requested.ProofPath.Steps) - 1
-				lastProof, err = decodeAssetProofPathStep(
-					&requested.ProofPath.Steps[tip],
-					requested.ProofPath.stepWitnessCount(tip),
+			anchorOut := lastProof.OutPoint()
+			if _, ok := pathTipsByAnchor[anchorOut]; !ok {
+				pathAnchorOrder = append(
+					pathAnchorOrder, anchorOut,
 				)
 			}
-			if err != nil {
-				return nil, fmt.Errorf("decode input %d proof path tip: %w",
-					idx, err)
-			}
+			pathTipsByAnchor[anchorOut] = append(
+				pathTipsByAnchor[anchorOut], lastProof,
+			)
 			verificationFrom = VerificationOriginHost
 			verificationText = "host verified the confirmed proof base"
 		} else {
@@ -763,6 +759,18 @@ func (b *TxBuilder) resolveInputs(ctx context.Context,
 			return nil, fmt.Errorf("%w: input %d outpoint %v is "+
 				"spent by proof path transaction %v",
 				ErrProofPathInvalid, idx, outpoint, spender)
+		}
+	}
+
+	// Verify that every anchor output spent by proof-path inputs
+	// (confirmed or unconfirmed) contains only the supplied asset leaves
+	// and their alternate leaves, with no undisclosed passive assets.
+	for _, anchorOut := range pathAnchorOrder {
+		if err := verifyAnchorOutputAssets(
+			pathTipsByAnchor[anchorOut],
+		); err != nil {
+			return nil, fmt.Errorf("verify anchor %v isolation: %w",
+				anchorOut, err)
 		}
 	}
 
@@ -1088,6 +1096,36 @@ func (b *TxBuilder) resolveInputSigningKeys(ctx context.Context,
 	return nil
 }
 
+// DeriveUniqueScriptKey derives the expected UniquePedersen Taproot output
+// script key for issuanceID from a wallet's base script key. Callers building
+// multi-issuance grouped outputs can use this to verify that each committed
+// change leaf uses the key derived from their pinned wallet key.
+func DeriveUniqueScriptKey(base tapsdk.ScriptKey,
+	issuanceID tapsdk.AssetID) (tapsdk.PubKey, error) {
+
+	if len(base.TapTweak) != 0 {
+		return tapsdk.PubKey{}, fmt.Errorf("multi-issuance grouped " +
+			"outputs cannot preserve a pre-tweaked external script key")
+	}
+	key, err := tapAssetScriptKey(base)
+	if err != nil {
+		return tapsdk.PubKey{}, err
+	}
+	gen, err := uniqueScriptKeyGen(key)
+	if err != nil {
+		return tapsdk.PubKey{}, err
+	}
+	derived, err := gen(asset.ID(issuanceID))
+	if err != nil {
+		return tapsdk.PubKey{}, err
+	}
+	if derived.PubKey == nil {
+		return tapsdk.PubKey{}, fmt.Errorf("derived script key is nil")
+	}
+
+	return tapsdk.ParsePubKey(derived.PubKey.SerializeCompressed())
+}
+
 func uniqueScriptKeyGen(base asset.ScriptKey) (tapsend.ScriptKeyGen, error) {
 	if base.TweakedScriptKey == nil ||
 		base.TweakedScriptKey.RawKey.PubKey == nil {
@@ -1095,12 +1133,18 @@ func uniqueScriptKeyGen(base asset.ScriptKey) (tapsend.ScriptKeyGen, error) {
 		return nil, fmt.Errorf("multi-issuance grouped output requires " +
 			"the raw asset script key")
 	}
-	rawKey := base.TweakedScriptKey.RawKey.PubKey
+	rawKey := base.TweakedScriptKey.RawKey
 	return func(assetID asset.ID) (asset.ScriptKey, error) {
-		return asset.DeriveUniqueScriptKey(
-			*rawKey, assetID,
+		derived, err := asset.DeriveUniqueScriptKey(
+			*rawKey.PubKey, assetID,
 			asset.ScriptKeyDerivationUniquePedersen,
 		)
+		if err != nil {
+			return asset.ScriptKey{}, err
+		}
+		derived.RawKey.KeyLocator = rawKey.KeyLocator
+
+		return derived, nil
 	}, nil
 }
 
