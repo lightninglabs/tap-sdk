@@ -164,9 +164,17 @@ Supported asset script modes are:
 - `AssetScriptWallet`, for a fresh backend wallet key;
 - `AssetScriptExternal`, for a complete caller-supplied script key;
 - `AssetScriptOPTrue`, for an OP_TRUE asset leaf protected by the
-  Bitcoin-level policy; and
+  Bitcoin-level policy;
+- `AssetScriptV2Address`, for sending directly to an external Taproot Assets
+  V2 address (inheriting the address's internal key, tapscript sibling,
+  proof courier, and per-issuance unique Pedersen script key); and
 - `AssetScriptBurn`, for the protocol burn key derived from each concrete
   virtual packet's input `PrevID`.
+
+Caller-provided witnesses may also set `AssetWitnessPlan.SingleInput` so each
+input stays isolated in its own 1-input virtual packet (required for
+pre-signed 1-input `SIGHASH_NONE` boarding witnesses whose sighash commits to
+a single-input virtual prevout).
 
 When one group-key request consumes multiple issuances, each concrete output
 needs a distinct asset commitment key. The builder derives the protocol's
