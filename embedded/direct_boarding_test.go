@@ -2,6 +2,7 @@ package embedded
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/url"
@@ -595,6 +596,71 @@ func TestDirectBoardingSigHashNoneAndExternalV2Claim(t *testing.T) {
 	}
 	require.NotEmpty(t, aliceClaimInputs)
 
+	// Also verify the unconfirmed ProofPaths for BOTH vtxo-alice and
+	// vtxo-bob (including the merged issuance 2 where both spine and
+	// co-input live inside batchOutpoint under distinct isolated OP_TRUE
+	// script keys).
+	batchPathByKey := make(map[tapsdk.PubKey]*customanchor.ProofPath, len(batchOutputs))
+	for _, out := range batchOutputs {
+		in := commitInputsByPacket[out.PacketIndex]
+		batchPathByKey[out.ScriptKey] = &customanchor.ProofPath{
+			ConfirmedBaseProof: bytes.Clone(in.ProofSource.Blob),
+			Steps: []customanchor.ProofPathStep{{
+				TransitionProof: proofBlobFor(committedBatch, out),
+			}},
+		}
+	}
+	batchPathByInputID := make(map[string]*customanchor.ProofPath, len(batchOutputs))
+	for idx, out := range batchOutputs {
+		id := out.LogicalOutputID + "-" + hex.EncodeToString([]byte{byte(idx)})
+		batchPathByInputID[id] = batchPathByKey[out.ScriptKey]
+	}
+	pathsByOutput := make(map[string][]*customanchor.ProofPath)
+	expectedAmounts := make(map[string][]uint64)
+	var sawMerged bool
+	for _, out := range committedTree.Outputs {
+		pktInputs := treeInputsByPacket[out.PacketIndex]
+		if len(pktInputs) > 1 {
+			sawMerged = true
+		}
+		var primary *customanchor.ProofPath
+		var coPaths []*customanchor.ProofPath
+		for _, in := range pktInputs {
+			bp := batchPathByInputID[in.LogicalInputID]
+			require.NotNil(t, bp)
+			if in.VirtualInputIndex == 0 {
+				primary = bp.Clone()
+			} else {
+				coPaths = append(coPaths, bp.Clone())
+			}
+		}
+		require.NotNil(t, primary)
+		primary.Steps = append(primary.Steps, customanchor.ProofPathStep{
+			TransitionProof: proofBlobFor(committedTree, out),
+			CoInputPaths:    coPaths,
+		})
+		pathsByOutput[out.LogicalOutputID] = append(
+			pathsByOutput[out.LogicalOutputID], primary,
+		)
+		expectedAmounts[out.LogicalOutputID] = append(
+			expectedAmounts[out.LogicalOutputID], out.Amount,
+		)
+	}
+	require.True(t, sawMerged, "expected a merged shared-outpoint ProofPath")
+	pathVerifier := &directBoardingPathVerifier{
+		client: sender.client,
+	}
+	for _, outID := range []string{"vtxo-alice", "vtxo-bob"} {
+		summaries, err := customanchor.VerifyAnchorProofPaths(
+			ctx, pathsByOutput[outID], pathVerifier,
+		)
+		require.NoError(t, err)
+		require.Len(t, summaries, len(expectedAmounts[outID]))
+		for i, wantAmt := range expectedAmounts[outID] {
+			require.Equal(t, wantAmt, summaries[i].Amount)
+		}
+	}
+
 	// 6. Unilateral claim directly to external recipient's V2 address via
 	// AssetScriptV2Address + PublishTransfer on Alice's lightweight
 	// embedded client (NO local anchor wallet)!
@@ -728,4 +794,32 @@ func TestDirectBoardingSigHashNoneAndExternalV2Claim(t *testing.T) {
 	recipient.waitTransfer(backTxid, TransferConfirmed)
 	recipient.waitDelivered(backTxid)
 	require.NoError(t, sender.client.SyncReceives(ctx))
+}
+
+type directBoardingPathVerifier struct {
+	client *Client
+}
+
+func (v *directBoardingPathVerifier) VerifyConfirmedProof(ctx context.Context,
+	proofFile []byte) (*customanchor.ConfirmedProofVerification, error) {
+
+	file, err := proof.DecodeFile(proofFile)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := file.Verify(
+		ctx, v.client.engine.verifierCtx(ctx),
+	); err != nil {
+		return nil, err
+	}
+
+	return &customanchor.ConfirmedProofVerification{
+		AnchorAssetInventoryComplete: true,
+	}, nil
+}
+
+func (v *directBoardingPathVerifier) VerifyUnconfirmedAnchor(context.Context,
+	customanchor.UnconfirmedAnchorVerification) error {
+
+	return nil
 }
