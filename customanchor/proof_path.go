@@ -902,10 +902,23 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 
 		// Resolve every co-input path to a verified tip first. The
 		// tips define, together with the spine tip, exactly which
-		// asset outpoints this step may consume — otherwise the
-		// declared co-paths would be unbound decoration.
+		// asset inputs this step may consume — otherwise the declared
+		// co-paths would be unbound decoration. Keying by PrevID allows
+		// merging distinct asset leaves that share an anchor outpoint
+		// (for example, isolated SingleInput commitments deposited into
+		// the same batch output under distinct OP_TRUE script keys).
 		coPaths := p.stepCoInputPaths(i)
-		expected := map[wire.OutPoint]struct{}{
+		spinePrevID := asset.PrevID{
+			OutPoint: previous.OutPoint,
+			ID:       previous.Asset.ID(),
+			ScriptKey: asset.ToSerialized(
+				previous.Asset.ScriptKey.PubKey,
+			),
+		}
+		expectedPrevIDs := map[asset.PrevID]struct{}{
+			spinePrevID: {},
+		}
+		expectedOutpoints := map[wire.OutPoint]struct{}{
 			previous.OutPoint: {},
 		}
 		spentOutpoints := []wire.OutPoint{previous.OutPoint}
@@ -922,7 +935,14 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 				)
 			}
 			coOutpoint := coTip.OutPoint()
-			if _, ok := expected[coOutpoint]; ok {
+			coPrevID := asset.PrevID{
+				OutPoint: coOutpoint,
+				ID:       coTip.Asset.ID(),
+				ScriptKey: asset.ToSerialized(
+					coTip.Asset.ScriptKey.PubKey,
+				),
+			}
+			if _, ok := expectedPrevIDs[coPrevID]; ok {
 				return nil, fmt.Errorf(
 					"%w: step %d duplicate co-input "+
 						"outpoint %v",
@@ -930,7 +950,8 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 					coOutpoint,
 				)
 			}
-			expected[coOutpoint] = struct{}{}
+			expectedPrevIDs[coPrevID] = struct{}{}
+			expectedOutpoints[coOutpoint] = struct{}{}
 			spentOutpoints = append(spentOutpoints, coOutpoint)
 
 			// A merging transition may only consume prior states
@@ -959,13 +980,17 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 			coInputs = append(coInputs, *coInput)
 		}
 
-		err = verifyAssetProofPathStepInputBinding(transition, expected)
+		err = verifyAssetProofPathStepInputBinding(
+			transition, expectedPrevIDs,
+		)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"verify step %d input binding: %w", i, err,
 			)
 		}
-		err = verifyAssetProofPathAnchorSpend(transition, expected)
+		err = verifyAssetProofPathAnchorSpend(
+			transition, expectedOutpoints,
+		)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"verify step %d anchor inputs: %w", i, err,
@@ -1142,12 +1167,12 @@ func verifyAssetProofPathIdentity(previous *asset.Asset,
 }
 
 // verifyAssetProofPathStepInputBinding requires a step's transition to spend
-// exactly the expected asset outpoints: the spine tip plus every declared
+// exactly the expected asset inputs: the spine tip plus every declared
 // co-input tip. The complete witness set of a split transition lives on the
 // root asset, so the binding reads the transition's effective witnesses
 // rather than the selected output's.
 func verifyAssetProofPathStepInputBinding(transition *proof.Proof,
-	expected map[wire.OutPoint]struct{}) error {
+	expected map[asset.PrevID]struct{}) error {
 
 	witnesses := transition.Asset.PrevWitnesses
 	if transition.Asset.HasSplitCommitmentWitness() {
@@ -1160,7 +1185,7 @@ func verifyAssetProofPathStepInputBinding(transition *proof.Proof,
 		witnesses = witnesses[0].SplitCommitment.RootAsset.PrevWitnesses
 	}
 
-	spent := make(map[wire.OutPoint]struct{})
+	spent := make(map[asset.PrevID]struct{}, len(expected))
 	for i := range witnesses {
 		prevID := witnesses[i].PrevID
 		if prevID == nil {
@@ -1170,14 +1195,14 @@ func verifyAssetProofPathStepInputBinding(transition *proof.Proof,
 				i,
 			)
 		}
-		if _, ok := expected[prevID.OutPoint]; !ok {
+		if _, ok := expected[*prevID]; !ok {
 			return fmt.Errorf(
 				"%w: transition spends undeclared outpoint "+
 					"%v", ErrProofPathInvalid,
 				prevID.OutPoint,
 			)
 		}
-		spent[prevID.OutPoint] = struct{}{}
+		spent[*prevID] = struct{}{}
 	}
 	if len(spent) != len(expected) {
 		return fmt.Errorf(
@@ -1553,11 +1578,14 @@ func decodeAssetProofPathStep(step *ProofPathStep,
 		)
 	}
 
-	// Every witness must be complete, and exactly one of them must spend
-	// the step's declared predecessor. A merging transition may carry
-	// more, but each of those is pinned to a declared co-input tip by
-	// verifyAssetProofPathStepInputBinding, so none can hide an unproven
-	// input.
+	// Every witness must be complete with a distinct asset PrevID, and at
+	// least one must spend the step's declared predecessor outpoint. A
+	// merging transition may carry multiple witnesses sharing
+	// transition.PrevOut when distinct script keys live inside the same
+	// anchor outpoint; verifyAssetProofPathStepInputBinding pins every
+	// witness 1-to-1 to the spine tip and declared co-input tips, so none
+	// can hide an unproven input.
+	seenPrevIDs := make(map[asset.PrevID]struct{}, len(witnesses))
 	predecessors := 0
 	for i := range witnesses {
 		witness := &witnesses[i]
@@ -1569,15 +1597,22 @@ func decodeAssetProofPathStep(step *ProofPathStep,
 				ErrProofPathInvalid, i,
 			)
 		}
+		if _, dup := seenPrevIDs[*witness.PrevID]; dup {
+			return nil, fmt.Errorf(
+				"%w: transition duplicates asset input %v",
+				ErrProofPathInvalid, *witness.PrevID,
+			)
+		}
+		seenPrevIDs[*witness.PrevID] = struct{}{}
 		if witness.PrevID.OutPoint == transition.PrevOut {
 			predecessors++
 		}
 	}
-	if predecessors != 1 {
+	if predecessors == 0 {
 		return nil, fmt.Errorf(
 			"%w: transition must spend its declared predecessor "+
-				"exactly once, found %d",
-			ErrProofPathInvalid, predecessors,
+				"at least once",
+			ErrProofPathInvalid,
 		)
 	}
 
