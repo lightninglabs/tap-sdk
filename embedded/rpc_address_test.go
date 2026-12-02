@@ -309,21 +309,28 @@ func TestNewAddrRejects(t *testing.T) {
 		},
 		code: codes.Unimplemented,
 	}, {
-		name: "caller internal key",
+		name: "empty caller internal key",
+		req: &taprpc.NewAddrRequest{
+			AssetId:     assetID,
+			InternalKey: &taprpc.KeyDescriptor{},
+		},
+		code: codes.InvalidArgument,
+	}, {
+		name: "invalid caller internal key",
 		req: &taprpc.NewAddrRequest{
 			AssetId: assetID,
 			InternalKey: &taprpc.KeyDescriptor{
-				RawKeyBytes: groupKey,
+				RawKeyBytes: []byte{0x02, 0x01},
 			},
 		},
-		code: codes.Unimplemented,
+		code: codes.InvalidArgument,
 	}, {
-		name: "tapscript sibling",
+		name: "invalid tapscript sibling",
 		req: &taprpc.NewAddrRequest{
 			AssetId:          assetID,
 			TapscriptSibling: []byte{1},
 		},
-		code: codes.Unimplemented,
+		code: codes.InvalidArgument,
 	}}
 
 	for _, tc := range tests {
