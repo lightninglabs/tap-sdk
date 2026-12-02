@@ -13,6 +13,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/taproot-assets/address"
@@ -764,17 +765,43 @@ func matchReceive(addr *receiveAddress, outpoint wire.OutPoint,
 			output.assetID)
 	}
 
-	// The wallet signs for the anchor output with the internal key of the
-	// address, and the address names no script the output may commit to.
+	// The anchor output must commit to the address's internal key and
+	// optional tapscript sibling.
 	inclusion := &tip.InclusionProof
 	if !inclusion.InternalKey.IsEqual(&addr.tap.InternalKey) {
 		return fmt.Errorf("anchor output of asset %v is not under "+
 			"the internal key of the address", output.assetID)
 	}
-	commitment := inclusion.CommitmentProof
-	if commitment != nil && commitment.TapSiblingPreimage != nil {
-		return fmt.Errorf("anchor output of asset %v commits to a "+
-			"script the address does not name", output.assetID)
+	comm := inclusion.CommitmentProof
+	switch {
+	case addr.tap.TapscriptSibling == nil:
+		if comm != nil && comm.TapSiblingPreimage != nil {
+			return fmt.Errorf("anchor output of asset %v commits "+
+				"to a script the address does not name",
+				output.assetID)
+		}
+
+	default:
+		if comm == nil || comm.TapSiblingPreimage == nil {
+			return fmt.Errorf("anchor output of asset %v misses "+
+				"the tapscript sibling of the address",
+				output.assetID)
+		}
+		wantHash, err := addr.tap.TapscriptSibling.TapHash()
+		if err != nil {
+			return fmt.Errorf("hash address tapscript sibling: %w",
+				err)
+		}
+		gotHash, err := comm.TapSiblingPreimage.TapHash()
+		if err != nil {
+			return fmt.Errorf("hash proof tapscript sibling: %w",
+				err)
+		}
+		if *wantHash != *gotHash {
+			return fmt.Errorf("anchor output of asset %v commits "+
+				"to a different tapscript sibling than the "+
+				"address", output.assetID)
+		}
 	}
 
 	return nil
@@ -825,7 +852,15 @@ func matchAnchorOutput(addr *receiveAddress, tips []*proof.Proof) error {
 		return fmt.Errorf("merge alternate leaves: %w", err)
 	}
 
-	tapscriptRoot := tapCommitment.TapscriptRoot(nil)
+	var siblingHash *chainhash.Hash
+	if addr.tap.TapscriptSibling != nil {
+		siblingHash, err = addr.tap.TapscriptSibling.TapHash()
+		if err != nil {
+			return fmt.Errorf("hash address tapscript sibling: %w",
+				err)
+		}
+	}
+	tapscriptRoot := tapCommitment.TapscriptRoot(siblingHash)
 	outputKey := txscript.ComputeTaprootOutputKey(
 		&addr.tap.InternalKey, tapscriptRoot[:],
 	)
