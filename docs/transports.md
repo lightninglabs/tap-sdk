@@ -207,7 +207,9 @@ For each transfer the engine checks the block the sender names against the
 chain source, fetches the proofs from the courier's universe back to the
 issuance, and verifies the file. It then checks that the last proof creates
 the announced output under the keys of the address: the script key derived
-for the asset, the internal key of the address, and no tapscript sibling. The
+for the asset, the internal key of the address, and its tapscript sibling
+(empty for standard wallet addresses, or matching the caller-supplied
+sibling preimage for composed V2 addresses). The
 output must also be one the wallet can spend: of the asset version of the
 address, and without a time lock. A transfer that passes is stored as an owned
 asset output. One that does not is recorded as failed, and the wallet takes

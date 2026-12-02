@@ -61,11 +61,9 @@ func (s *addressServer) NewAddr(ctx context.Context,
 			"version 2 addresses only", req.AddressVersion)
 	}
 
-	if req.ScriptKey != nil || req.InternalKey != nil ||
-		len(req.TapscriptSibling) != 0 {
-
-		return nil, status.Error(codes.Unimplemented, "caller keys "+
-			"and tapscript siblings are not supported")
+	if req.ScriptKey != nil {
+		return nil, status.Error(codes.Unimplemented, "caller script "+
+			"keys are not supported")
 	}
 
 	assetID, groupKey, err := addrAsset(req)
@@ -75,6 +73,40 @@ func (s *addressServer) NewAddr(ctx context.Context,
 	courier, err := s.courier(req.ProofCourierAddr)
 	if err != nil {
 		return nil, err
+	}
+
+	var sibling *commitment.TapscriptPreimage
+	if len(req.TapscriptSibling) != 0 {
+		sibling, _, err = commitment.MaybeDecodeTapscriptPreimage(
+			req.TapscriptSibling,
+		)
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"invalid tapscript sibling: %v", err)
+		}
+		if sibling == nil {
+			return nil, status.Error(codes.InvalidArgument,
+				"empty tapscript sibling")
+		}
+		if _, err := sibling.TapHash(); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"invalid tapscript sibling hash: %v", err)
+		}
+	}
+
+	var customInternalKey *btcec.PublicKey
+	if req.InternalKey != nil {
+		if len(req.InternalKey.RawKeyBytes) == 0 {
+			return nil, status.Error(codes.InvalidArgument,
+				"internal key raw bytes are required")
+		}
+		customInternalKey, err = btcec.ParsePubKey(
+			req.InternalKey.RawKeyBytes,
+		)
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"invalid internal key: %v", err)
+		}
 	}
 
 	height, _, err := s.engine.chain.BestBlock(ctx)
@@ -88,11 +120,19 @@ func (s *addressServer) NewAddr(ctx context.Context,
 	if err != nil {
 		return nil, fmt.Errorf("error deriving script key: %w", err)
 	}
-	internalKey, err := s.engine.nextInternalKey(
-		ctx, asset.TaprootAssetsKeyFamily,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("error deriving internal key: %w", err)
+
+	var internalPubKey *btcec.PublicKey
+	if customInternalKey != nil {
+		internalPubKey = customInternalKey
+	} else {
+		internalKey, err := s.engine.nextInternalKey(
+			ctx, asset.TaprootAssetsKeyFamily,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("error deriving internal key: "+
+				"%w", err)
+		}
+		internalPubKey = internalKey.PubKey
 	}
 
 	// address.New needs the asset's genesis and group witness, which the
@@ -112,7 +152,8 @@ func (s *addressServer) NewAddr(ctx context.Context,
 		// The sender derives the script key of each asset output from
 		// the raw key, so the address names no BIP-86 output key.
 		ScriptKey:        *scriptKey.PubKey,
-		InternalKey:      *internalKey.PubKey,
+		InternalKey:      *internalPubKey,
+		TapscriptSibling: sibling,
 		Amount:           req.Amt,
 		ProofCourierAddr: *courier,
 	}
@@ -124,7 +165,7 @@ func (s *addressServer) NewAddr(ctx context.Context,
 	record := AddressRecord{
 		ScriptKey:      asset.ToSerialized(scriptKey.PubKey),
 		Encoded:        rpcAddr.Encoded,
-		InternalKey:    asset.ToSerialized(internalKey.PubKey),
+		InternalKey:    asset.ToSerialized(internalPubKey),
 		CreationHeight: height,
 		CreatedAt:      time.Now(),
 	}
