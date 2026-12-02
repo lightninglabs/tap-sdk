@@ -87,6 +87,12 @@ type AssetWitnessPlan struct {
 
 	// Stack is the final witness stack for caller-provided mode.
 	Stack [][]byte
+
+	// SingleInput requires this caller-provided input to be placed in its
+	// own 1-input virtual packet rather than merged with other inputs of
+	// the same issuance. Use this for pre-signed 1-input SIGHASH_NONE
+	// witnesses that authorize only a single virtual input.
+	SingleInput bool
 }
 
 // AssetOutput is one logical asset output in a custom-anchor plan.
@@ -139,6 +145,12 @@ const (
 
 	// AssetScriptBurn creates an explicitly unspendable burn output.
 	AssetScriptBurn
+
+	// AssetScriptV2Address derives per-issuance UniquePedersen script keys
+	// and anchor parameters from a Taproot Assets V2 address, attaching the
+	// address to each virtual output so the backend delivers confirmed
+	// proofs via the address's proof courier and auth mailbox.
+	AssetScriptV2Address
 )
 
 // AssetScriptPlan is a tagged asset script construction plan. Exactly
@@ -158,6 +170,16 @@ type AssetScriptPlan struct {
 
 	// Burn selects an explicitly unspendable asset output.
 	Burn *AssetBurnScriptPlan
+
+	// V2Address targets a Taproot Assets V2 address for external proof
+	// delivery.
+	V2Address *AssetV2AddressScriptPlan
+}
+
+// AssetV2AddressScriptPlan targets a Taproot Assets V2 address.
+type AssetV2AddressScriptPlan struct {
+	// Address is the bech32m-encoded Taproot Assets V2 address.
+	Address string
 }
 
 // AssetWalletScriptPlan asks the backend wallet for an asset script key.
@@ -739,6 +761,10 @@ func (p *AssetWitnessPlan) Validate() error {
 			return fmt.Errorf("backend signer mode cannot include a " +
 				"caller witness stack")
 		}
+		if p.SingleInput {
+			return fmt.Errorf("single-input isolation requires " +
+				"caller-provided witness mode")
+		}
 
 		return nil
 
@@ -774,8 +800,15 @@ func (o *AssetOutput) Validate() error {
 	if o.AnchorValueSat == 0 {
 		return fmt.Errorf("anchor value is required")
 	}
-	if err := o.Anchor.Validate(); err != nil {
-		return fmt.Errorf("anchor plan: %w", err)
+	// V2 address outputs inherit their anchor internal key and tapscript
+	// sibling from the decoded address when the caller leaves Anchor empty.
+	emptyAnchor := o.Anchor.InternalKey == (tapsdk.InternalKey{}) &&
+		len(o.Anchor.Tapscript.TapLeaves) == 0 &&
+		len(o.Anchor.Tapscript.SerializedSibling) == 0
+	if o.Script.Mode != AssetScriptV2Address || !emptyAnchor {
+		if err := o.Anchor.Validate(); err != nil {
+			return fmt.Errorf("anchor plan: %w", err)
+		}
 	}
 	if o.Timelocks.Absolute != 0 || o.Timelocks.Relative != 0 {
 		return fmt.Errorf("asset timelocks are not supported")
@@ -792,7 +825,7 @@ func (p *AssetScriptPlan) Validate() error {
 
 	variantCount := countCustomAnchorVariants(
 		p.Wallet != nil, p.External != nil, p.OPTrue != nil,
-		p.Burn != nil,
+		p.Burn != nil, p.V2Address != nil,
 	)
 	if variantCount != 1 {
 		return fmt.Errorf("asset script plan requires exactly one variant")
@@ -827,6 +860,15 @@ func (p *AssetScriptPlan) Validate() error {
 	case AssetScriptBurn:
 		if p.Burn == nil {
 			return fmt.Errorf("burn script mode requires burn variant")
+		}
+
+	case AssetScriptV2Address:
+		if p.V2Address == nil {
+			return fmt.Errorf("V2 address script mode requires V2 address " +
+				"variant")
+		}
+		if p.V2Address.Address == "" {
+			return fmt.Errorf("V2 address is required")
 		}
 
 	default:
@@ -1385,6 +1427,10 @@ func cloneCustomAssetScript(
 	if plan.Burn != nil {
 		burn := *plan.Burn
 		clone.Burn = &burn
+	}
+	if plan.V2Address != nil {
+		v2 := *plan.V2Address
+		clone.V2Address = &v2
 	}
 
 	return clone
