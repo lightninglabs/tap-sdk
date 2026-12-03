@@ -3,6 +3,8 @@ package customanchor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"net/url"
@@ -97,6 +99,7 @@ type customAnchorOutputMaterial struct {
 	sibling      *commitment.TapscriptPreimage
 	scriptKey    tapsend.ScriptKeyGen
 	proofURL     *url.URL
+	v2Address    *address.Tap
 }
 
 type customAnchorPassiveMaterial struct {
@@ -805,36 +808,54 @@ func (b *TxBuilder) resolveOutputs(ctx context.Context,
 		}
 		seen[identity] = struct{}{}
 
-		internalKey, err := btcec.ParsePubKey(
-			requested.Anchor.InternalKey.PubKey[:],
+		var (
+			internalKey *btcec.PublicKey
+			sibling     *commitment.TapscriptPreimage
+			proofURL    *url.URL
+			v2Addr      *address.Tap
 		)
-		if err != nil {
-			return nil, fmt.Errorf("parse output %d anchor internal key: %w",
-				idx, err)
+		if requested.Script.Mode == AssetScriptV2Address {
+			var err error
+			v2Addr, err = b.resolveV2AddressOutput(requested)
+			if err != nil {
+				return nil, fmt.Errorf("output %d V2 address: %w",
+					idx, err)
+			}
+			internalKey = &v2Addr.InternalKey
+			sibling = v2Addr.TapscriptSibling
+			proofURL = &v2Addr.ProofCourierAddr
+		} else {
+			var err error
+			internalKey, err = btcec.ParsePubKey(
+				requested.Anchor.InternalKey.PubKey[:],
+			)
+			if err != nil {
+				return nil, fmt.Errorf("parse output %d anchor internal key: %w",
+					idx, err)
+			}
+			sibling, err = customAnchorSibling(requested.Anchor.Tapscript)
+			if err != nil {
+				return nil, fmt.Errorf("build output %d anchor sibling: %w",
+					idx, err)
+			}
+			if requested.ProofDelivery.CourierAddress != "" {
+				proofURL, err = url.ParseRequestURI(
+					requested.ProofDelivery.CourierAddress,
+				)
+				if err != nil {
+					return nil, fmt.Errorf("parse output %d proof courier: %w",
+						idx, err)
+				}
+			}
 		}
-		sibling, err := customAnchorSibling(requested.Anchor.Tapscript)
-		if err != nil {
-			return nil, fmt.Errorf("build output %d anchor sibling: %w",
-				idx, err)
-		}
+
 		multiIssuance := len(issuances[customAnchorAssetKey(requested.AssetRef)]) > 1
 		scriptKey, err := b.customAssetScriptKey(
-			ctx, requested.Script, multiIssuance,
+			ctx, requested.Script, multiIssuance, v2Addr,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("build output %d asset script: %w", idx,
 				err)
-		}
-
-		var proofURL *url.URL
-		if requested.ProofDelivery.CourierAddress != "" {
-			proofURL, err = url.ParseRequestURI(
-				requested.ProofDelivery.CourierAddress,
-			)
-			if err != nil {
-				return nil, fmt.Errorf("parse output %d proof courier: %w",
-					idx, err)
-			}
 		}
 
 		outputs[idx] = customAnchorOutputMaterial{
@@ -844,6 +865,7 @@ func (b *TxBuilder) resolveOutputs(ctx context.Context,
 			sibling:      sibling,
 			scriptKey:    scriptKey,
 			proofURL:     proofURL,
+			v2Address:    v2Addr,
 		}
 	}
 
@@ -868,61 +890,183 @@ func (b *TxBuilder) buildActivePackets(ctx context.Context,
 	sort.Strings(groupKeys)
 
 	var (
-		packets        []*tappsbt.VPacket
-		backendSigning []bool
+		packets            []*tappsbt.VPacket
+		backendSigning     []bool
+		isolatedPacketKeys = make(map[int]*btcec.PublicKey)
 	)
 	for _, key := range groupKeys {
 		groupInputs := inputGroups[key]
-		groupProofs := make([]*proof.Proof, len(groupInputs))
-		for idx := range groupInputs {
-			groupProofs[idx] = groupInputs[idx].proof
-		}
 
-		var allocations []*tapsend.Allocation
+		var groupOutputs []customAnchorOutputMaterial
 		for idx := range outputs {
-			output := outputs[idx]
-			if customAnchorAssetKey(output.request.AssetRef) != key {
-				continue
+			if customAnchorAssetKey(outputs[idx].request.AssetRef) == key {
+				groupOutputs = append(groupOutputs, outputs[idx])
 			}
-
-			bip32, taprootBip32 := customAnchorKeyDerivations(
-				output.request.Anchor.InternalKey, b.coinType,
-			)
-			allocations = append(allocations, &tapsend.Allocation{
-				Type:                   tapsend.CommitAllocationToRemote,
-				OutputIndex:            output.request.AnchorOutputIndex,
-				InternalKey:            output.internalKey,
-				Bip32Derivation:        bip32,
-				TaprootBip32Derivation: taprootBip32,
-				SiblingPreimage:        output.sibling,
-				GenScriptKey:           output.scriptKey,
-				Amount:                 output.request.Amount,
-				AssetVersion:           asset.V1,
-				BtcAmount: btcutil.Amount(
-					output.request.AnchorValueSat,
-				),
-				ProofDeliveryAddress: output.proofURL,
-			})
 		}
-		if len(allocations) == 0 {
+		if len(groupOutputs) == 0 {
 			return nil, nil, nil, fmt.Errorf("asset input group %q has no "+
 				"matching outputs", groupInputs[0].request.AssetRef)
 		}
 
-		groupPackets, err := tapsend.DistributeCoins(
-			groupProofs, allocations, b.params, true, tappsbt.V1,
+		var (
+			isolatedInputs []customAnchorInputMaterial
+			mergedInputs   []customAnchorInputMaterial
 		)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("distribute asset group %q: %w",
-				groupInputs[0].request.AssetRef, err)
+		for idx := range groupInputs {
+			if groupInputs[idx].request.Witness.SingleInput {
+				isolatedInputs = append(isolatedInputs, groupInputs[idx])
+			} else {
+				mergedInputs = append(mergedInputs, groupInputs[idx])
+			}
 		}
-		burnOutputs := make(map[uint32]struct{})
-		for idx := range outputs {
-			output := outputs[idx]
-			if customAnchorAssetKey(output.request.AssetRef) == key &&
-				output.request.Script.Mode == AssetScriptBurn {
 
+		var groupPackets []*tappsbt.VPacket
+		if len(isolatedInputs) > 0 {
+			if len(groupOutputs) != 1 ||
+				groupOutputs[0].request.Script.Mode != AssetScriptOPTrue {
+
+				return nil, nil, nil, fmt.Errorf("single-input asset "+
+					"witnesses for %q require one OP_TRUE output",
+					groupInputs[0].request.AssetRef)
+			}
+			batchOut := groupOutputs[0]
+			bip32, taprootBip32 := customAnchorKeyDerivations(
+				batchOut.request.Anchor.InternalKey, b.coinType,
+			)
+
+			for idx := range isolatedInputs {
+				isoIn := isolatedInputs[idx]
+				prevID := customAnchorInputPrevID(isoIn)
+				isoKey, err := isolatedOPTrueInternalKey(
+					batchOut.request.Script.OPTrue.InternalKey.RawKeyBytes,
+					prevID,
+				)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("derive isolated "+
+						"OP_TRUE key for input %q: %w", isoIn.request.ID, err)
+				}
+				alloc := &tapsend.Allocation{
+					Type:                   tapsend.CommitAllocationToRemote,
+					OutputIndex:            batchOut.request.AnchorOutputIndex,
+					InternalKey:            batchOut.internalKey,
+					Bip32Derivation:        bip32,
+					TaprootBip32Derivation: taprootBip32,
+					SiblingPreimage:        batchOut.sibling,
+					GenScriptKey: opTrueScriptKeyGen(
+						isoKey,
+						batchOut.request.Script.OPTrue.InternalKey.KeyLocator,
+					),
+					Amount:       isoIn.proof.Asset.Amount,
+					AssetVersion: asset.V1,
+					BtcAmount: btcutil.Amount(
+						batchOut.request.AnchorValueSat,
+					),
+					ProofDeliveryAddress: batchOut.proofURL,
+				}
+				isoPackets, err := tapsend.DistributeCoins(
+					[]*proof.Proof{isoIn.proof},
+					[]*tapsend.Allocation{alloc},
+					b.params, true, tappsbt.V1,
+				)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("distribute isolated "+
+						"input %q: %w", isoIn.request.ID, err)
+				}
+				for _, pkt := range isoPackets {
+					isolatedPacketKeys[len(packets)+len(groupPackets)] = isoKey
+					groupPackets = append(groupPackets, pkt)
+				}
+			}
+
+			if len(mergedInputs) > 0 {
+				mergedProofs := make([]*proof.Proof, len(mergedInputs))
+				var mergedAmount uint64
+				for idx := range mergedInputs {
+					mergedProofs[idx] = mergedInputs[idx].proof
+					var err error
+					mergedAmount, err = checkedCustomAnchorAdd(
+						mergedAmount, mergedInputs[idx].proof.Asset.Amount,
+					)
+					if err != nil {
+						return nil, nil, nil, fmt.Errorf("sum merged "+
+							"inputs for %q: %w",
+							groupInputs[0].request.AssetRef, err)
+					}
+				}
+				alloc := &tapsend.Allocation{
+					Type:                   tapsend.CommitAllocationToRemote,
+					OutputIndex:            batchOut.request.AnchorOutputIndex,
+					InternalKey:            batchOut.internalKey,
+					Bip32Derivation:        bip32,
+					TaprootBip32Derivation: taprootBip32,
+					SiblingPreimage:        batchOut.sibling,
+					GenScriptKey:           batchOut.scriptKey,
+					Amount:                 mergedAmount,
+					AssetVersion:           asset.V1,
+					BtcAmount: btcutil.Amount(
+						batchOut.request.AnchorValueSat,
+					),
+					ProofDeliveryAddress: batchOut.proofURL,
+				}
+				mergedPackets, err := tapsend.DistributeCoins(
+					mergedProofs, []*tapsend.Allocation{alloc},
+					b.params, true, tappsbt.V1,
+				)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("distribute merged "+
+						"inputs for %q: %w",
+						groupInputs[0].request.AssetRef, err)
+				}
+				groupPackets = append(groupPackets, mergedPackets...)
+			}
+		} else {
+			groupProofs := make([]*proof.Proof, len(groupInputs))
+			for idx := range groupInputs {
+				groupProofs[idx] = groupInputs[idx].proof
+			}
+
+			allocations := make([]*tapsend.Allocation, 0, len(groupOutputs))
+			for idx := range groupOutputs {
+				output := groupOutputs[idx]
+				bip32, taprootBip32 := customAnchorKeyDerivations(
+					output.request.Anchor.InternalKey, b.coinType,
+				)
+				allocations = append(allocations, &tapsend.Allocation{
+					Type:                   tapsend.CommitAllocationToRemote,
+					OutputIndex:            output.request.AnchorOutputIndex,
+					InternalKey:            output.internalKey,
+					Bip32Derivation:        bip32,
+					TaprootBip32Derivation: taprootBip32,
+					SiblingPreimage:        output.sibling,
+					GenScriptKey:           output.scriptKey,
+					Amount:                 output.request.Amount,
+					AssetVersion:           asset.V1,
+					BtcAmount: btcutil.Amount(
+						output.request.AnchorValueSat,
+					),
+					ProofDeliveryAddress: output.proofURL,
+				})
+			}
+
+			var err error
+			groupPackets, err = tapsend.DistributeCoins(
+				groupProofs, allocations, b.params, true, tappsbt.V1,
+			)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("distribute asset group %q: %w",
+					groupInputs[0].request.AssetRef, err)
+			}
+		}
+
+		burnOutputs := make(map[uint32]struct{})
+		v2AddrOutputs := make(map[uint32]*address.Tap)
+		for idx := range groupOutputs {
+			output := groupOutputs[idx]
+			if output.request.Script.Mode == AssetScriptBurn {
 				burnOutputs[output.request.AnchorOutputIndex] = struct{}{}
+			}
+			if output.v2Address != nil {
+				v2AddrOutputs[output.request.AnchorOutputIndex] = output.v2Address
 			}
 		}
 		for packetIdx := range groupPackets {
@@ -932,6 +1076,9 @@ func (b *TxBuilder) buildActivePackets(ctx context.Context,
 			}
 			for outputIdx := range packet.Outputs {
 				virtualOutput := packet.Outputs[outputIdx]
+				if v2Addr, ok := v2AddrOutputs[virtualOutput.AnchorOutputIndex]; ok {
+					virtualOutput.Address = v2Addr
+				}
 				if _, ok := burnOutputs[virtualOutput.AnchorOutputIndex]; !ok {
 					continue
 				}
@@ -969,7 +1116,7 @@ func (b *TxBuilder) buildActivePackets(ctx context.Context,
 		packets = append(packets, groupPackets...)
 	}
 
-	planned, err := mapCustomAnchorOutputs(outputs, packets)
+	planned, err := mapCustomAnchorOutputs(outputs, packets, isolatedPacketKeys)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -977,9 +1124,115 @@ func (b *TxBuilder) buildActivePackets(ctx context.Context,
 	return packets, planned, backendSigning, nil
 }
 
+func (b *TxBuilder) resolveV2AddressOutput(
+	requested AssetOutput) (*address.Tap, error) {
+
+	decoded, err := address.DecodeAddress(
+		requested.Script.V2Address.Address, b.params,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("decode address: %w", err)
+	}
+	if decoded.Version != address.V2 {
+		return nil, fmt.Errorf("address version %d is not V2",
+			decoded.Version)
+	}
+	if decoded.GroupKey != nil {
+		groupPub, err := tapsdk.ParsePubKey(
+			decoded.GroupKey.SerializeCompressed(),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("parse address group key: %w", err)
+		}
+		addrRef := tapsdk.AssetRefFromGroupKey(groupPub)
+		if !addrRef.Equivalent(requested.AssetRef) {
+			return nil, fmt.Errorf("address group %s does not match "+
+				"requested asset %s", addrRef, requested.AssetRef)
+		}
+	} else {
+		addrRef := tapsdk.AssetRefFromAssetID(tapsdk.AssetID(decoded.AssetID))
+		if !addrRef.Equivalent(requested.AssetRef) {
+			return nil, fmt.Errorf("address asset %s does not match "+
+				"requested asset %s", addrRef, requested.AssetRef)
+		}
+	}
+	if decoded.Amount != 0 && decoded.Amount != requested.Amount {
+		return nil, fmt.Errorf("address amount %d does not match "+
+			"requested amount %d", decoded.Amount, requested.Amount)
+	}
+
+	if requested.Anchor.InternalKey != (tapsdk.InternalKey{}) {
+		provided, err := btcec.ParsePubKey(
+			requested.Anchor.InternalKey.PubKey[:],
+		)
+		if err != nil {
+			return nil, fmt.Errorf("parse anchor internal key: %w", err)
+		}
+		if !provided.IsEqual(&decoded.InternalKey) {
+			return nil, fmt.Errorf("anchor internal key does not match " +
+				"V2 address internal key")
+		}
+	}
+	if len(requested.Anchor.Tapscript.TapLeaves) != 0 ||
+		len(requested.Anchor.Tapscript.SerializedSibling) != 0 {
+
+		providedSibling, err := customAnchorSibling(requested.Anchor.Tapscript)
+		if err != nil {
+			return nil, fmt.Errorf("parse anchor tapscript sibling: %w", err)
+		}
+		if decoded.TapscriptSibling == nil || providedSibling == nil {
+			return nil, fmt.Errorf("anchor tapscript sibling does not " +
+				"match V2 address")
+		}
+		wantHash, err := decoded.TapscriptSibling.TapHash()
+		if err != nil {
+			return nil, fmt.Errorf("hash V2 address sibling: %w", err)
+		}
+		gotHash, err := providedSibling.TapHash()
+		if err != nil {
+			return nil, fmt.Errorf("hash provided sibling: %w", err)
+		}
+		if *wantHash != *gotHash {
+			return nil, fmt.Errorf("anchor tapscript sibling does not " +
+				"match V2 address")
+		}
+	}
+	if requested.ProofDelivery.CourierAddress != "" &&
+		requested.ProofDelivery.CourierAddress !=
+			decoded.ProofCourierAddr.String() {
+
+		return nil, fmt.Errorf("proof delivery courier %q does not match "+
+			"V2 address courier %q", requested.ProofDelivery.CourierAddress,
+			decoded.ProofCourierAddr.String())
+	}
+
+	return decoded, nil
+}
+
+func isolatedOPTrueInternalKey(baseKey tapsdk.PubKey,
+	prevID asset.PrevID) (*btcec.PublicKey, error) {
+
+	h := sha256.New()
+	_, _ = h.Write([]byte("customanchor/isolated-op-true/v1"))
+	_, _ = h.Write(baseKey[:])
+	_, _ = h.Write(prevID.OutPoint.Hash[:])
+	var indexBuf [4]byte
+	binary.BigEndian.PutUint32(indexBuf[:], prevID.OutPoint.Index)
+	_, _ = h.Write(indexBuf[:])
+	_, _ = h.Write(prevID.ID[:])
+	_, _ = h.Write(prevID.ScriptKey[:])
+	digest := h.Sum(nil)
+	_, pub := btcec.PrivKeyFromBytes(digest)
+	if pub == nil {
+		return nil, fmt.Errorf("failed to derive isolated OP_TRUE internal key")
+	}
+
+	return pub, nil
+}
+
 func (b *TxBuilder) customAssetScriptKey(ctx context.Context,
-	plan AssetScriptPlan, multiIssuance bool) (
-	tapsend.ScriptKeyGen, error) {
+	plan AssetScriptPlan, multiIssuance bool,
+	v2Addr *address.Tap) (tapsend.ScriptKeyGen, error) {
 
 	switch plan.Mode {
 	case AssetScriptWallet:
@@ -1030,6 +1283,18 @@ func (b *TxBuilder) customAssetScriptKey(ctx context.Context,
 		// each concrete virtual packet after coin distribution. NUMS is only
 		// a placeholder required by the allocation API.
 		return tapsend.StaticScriptKeyGen(asset.NUMSScriptKey), nil
+
+	case AssetScriptV2Address:
+		if v2Addr == nil {
+			return nil, fmt.Errorf("V2 address is not resolved")
+		}
+		rawKey := v2Addr.ScriptKey
+		return func(assetID asset.ID) (asset.ScriptKey, error) {
+			return asset.DeriveUniqueScriptKey(
+				rawKey, assetID,
+				asset.ScriptKeyDerivationUniquePedersen,
+			)
+		}, nil
 
 	default:
 		return nil, fmt.Errorf("unsupported asset script mode %d",
@@ -2027,7 +2292,9 @@ func mergeDerivations[T any](label string, dst *[]T, src []T) error {
 }
 
 func mapCustomAnchorOutputs(requestedOutputs []customAnchorOutputMaterial,
-	packets []*tappsbt.VPacket) ([]customAnchorPlannedOutput, error) {
+	packets []*tappsbt.VPacket,
+	isolatedPacketKeys map[int]*btcec.PublicKey) (
+	[]customAnchorPlannedOutput, error) {
 
 	result := make([]customAnchorPlannedOutput, 0)
 	mappedAmounts := make(map[uint32]uint64, len(requestedOutputs))
@@ -2045,6 +2312,7 @@ func mapCustomAnchorOutputs(requestedOutputs []customAnchorOutputMaterial,
 		if err != nil {
 			return nil, err
 		}
+		isolatedInternalKey := isolatedPacketKeys[packetIdx]
 
 		for outputIdx := range packet.Outputs {
 			vOut := packet.Outputs[outputIdx]
@@ -2066,11 +2334,23 @@ func mapCustomAnchorOutputs(requestedOutputs []customAnchorOutputMaterial,
 					continue
 				}
 				var expectedKey asset.ScriptKey
-				if candidate.request.Script.Mode == AssetScriptBurn {
+				switch {
+				case candidate.request.Script.Mode == AssetScriptBurn:
 					expectedKey = asset.NewScriptKey(asset.DeriveBurnKey(
 						packet.Inputs[0].PrevID,
 					))
-				} else {
+				case candidate.request.Script.Mode == AssetScriptOPTrue &&
+					isolatedInternalKey != nil:
+					expectedKey, _, err = customAssetOPTrueScriptKey(
+						isolatedInternalKey,
+						candidate.request.Script.OPTrue.InternalKey.KeyLocator,
+						issuance,
+					)
+					if err != nil {
+						return nil, fmt.Errorf("derive isolated output %q "+
+							"script key: %w", candidate.request.ID, err)
+					}
+				default:
 					expectedKey, err = candidate.scriptKey(issuance)
 					if err != nil {
 						return nil, fmt.Errorf("derive logical output %q "+
@@ -2095,12 +2375,15 @@ func mapCustomAnchorOutputs(requestedOutputs []customAnchorOutputMaterial,
 			}
 			var opTrueSpend *AssetOPTrueSpendInfo
 			if requested.request.Script.Mode == AssetScriptOPTrue {
-				internalKey, err := btcec.ParsePubKey(
-					requested.request.Script.OPTrue.InternalKey.RawKeyBytes[:],
-				)
-				if err != nil {
-					return nil, fmt.Errorf("parse output %q OP_TRUE "+
-						"internal key: %w", requested.request.ID, err)
+				internalKey := isolatedInternalKey
+				if internalKey == nil {
+					internalKey, err = btcec.ParsePubKey(
+						requested.request.Script.OPTrue.InternalKey.RawKeyBytes[:],
+					)
+					if err != nil {
+						return nil, fmt.Errorf("parse output %q OP_TRUE "+
+							"internal key: %w", requested.request.ID, err)
+					}
 				}
 				expectedKey, spendInfo, err := customAssetOPTrueScriptKey(
 					internalKey,
