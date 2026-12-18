@@ -5,8 +5,8 @@ and send them, inspect balances, export proofs, and query the universe.
 
 ## Prerequisites
 
-- Go 1.27.3+
-- `tapd` v0.8.5 or newer
+- Go 1.27.5+
+- `tapd` v0.9.0 with `lnd` v0.22.0-beta (for `main`; `v0.3.x` uses `tapd` v0.8.5+ with `lnd` v0.21.4-beta)
 - TLS certificate and macaroon for the `tapd` node
 
 For local development, the integration-test stack in [itest](../itest) starts

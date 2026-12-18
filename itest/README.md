@@ -7,7 +7,7 @@ lock-step.
 ## Prerequisites
 
 - Docker and Docker Compose
-- Go 1.27.3+
+- Go 1.27.5+
 - `curl` for bitcoind RPC fallback when `bitcoin-cli` is unavailable
 
 ## Run the Suite
@@ -38,9 +38,11 @@ make itest-down-main
 
 ## Version Targets
 
-The pinned compose stack uses tapd v0.8.5 and lnd v0.21.4-beta. Both tapd
-nodes set `proofactivationheight=1` so the suite exercises the new proof
-rules even on regtest. Image pins are in
+The pinned compose stack currently uses tapd v0.8.9 and lnd v0.21.4-beta until
+tapd v0.9.0 and lnd v0.22.0-beta are publicly released (tapd v0.9.0 is paired
+with lnd v0.22.0-beta, not v0.21.x). Both tapd nodes set
+`proofactivationheight=1` and `splittreeactivationheight=1` so the suite
+exercises both activation rules even on regtest. Image pins are in
 [`docker-compose.yml`](docker-compose.yml). The local override
 [`docker-compose.local.yml`](docker-compose.local.yml) rebuilds tapd from the
 upstream `taproot-assets` `main` branch. It also skips universe TLS
