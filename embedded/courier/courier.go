@@ -162,6 +162,9 @@ func universeKey(key embedded.ProofKey) *unirpc.UniverseKey {
 			ScriptKey: &unirpc.AssetKey_ScriptKeyBytes{
 				ScriptKeyBytes: key.ScriptKey[:],
 			},
+			Asset: &unirpc.AssetKey_AssetId{
+				AssetId: key.AssetID[:],
+			},
 		},
 	}
 }

@@ -13,6 +13,9 @@ import (
 	"google.golang.org/grpc"
 )
 
+// universeTreeVersion is the universe tree version required by tapd v0.9+.
+const universeTreeVersion uint32 = 1
+
 // universeClient is a wrapper around the universerpc.UniverseClient.
 type universeClient struct {
 	client      universerpc.UniverseClient
@@ -52,7 +55,7 @@ func (u *universeClient) InsertProof(ctx context.Context, rawProof []byte,
 		uniID.ProofType = universerpc.ProofType_PROOF_TYPE_ISSUANCE
 	}
 
-	// Build the leaf key using outpoint and script key.
+	// Build the leaf key using outpoint, script key, and optional asset ID.
 	leafKey := &universerpc.AssetKey{
 		Outpoint: &universerpc.AssetKey_OpStr{
 			OpStr: decoded.Outpoint.String(),
@@ -60,6 +63,11 @@ func (u *universeClient) InsertProof(ctx context.Context, rawProof []byte,
 		ScriptKey: &universerpc.AssetKey_ScriptKeyBytes{
 			ScriptKeyBytes: decoded.ScriptKey[:],
 		},
+	}
+	if !decoded.IssuanceID.IsZero() {
+		leafKey.Asset = &universerpc.AssetKey_AssetId{
+			AssetId: decoded.IssuanceID[:],
+		}
 	}
 
 	req := &universerpc.AssetProof{
@@ -206,10 +214,11 @@ func (u *universeClient) AssetLeafKeys(ctx context.Context,
 	}
 
 	rpcReq := &universerpc.AssetLeafKeysRequest{
-		Id:        rpcID,
-		Offset:    req.Offset,
-		Limit:     req.Limit,
-		Direction: marshalSortDirection(req.Direction),
+		Id:          rpcID,
+		Offset:      req.Offset,
+		Limit:       req.Limit,
+		Direction:   marshalSortDirection(req.Direction),
+		TreeVersion: universeTreeVersion,
 	}
 
 	resp, err := u.client.AssetLeafKeys(rpcCtx, rpcReq)
@@ -608,7 +617,8 @@ func (u *universeClient) Info(
 	}
 
 	return &tapsdk.UniverseInfo{
-		RuntimeID: resp.RuntimeId,
+		RuntimeID:   resp.RuntimeId,
+		TreeVersion: resp.TreeVersion,
 	}, nil
 }
 
@@ -928,6 +938,24 @@ func unmarshalAssetLeafKey(
 		key.ScriptKey = scriptKey
 	}
 
+	// Parse the optional asset ID.
+	switch v := rpcKey.Asset.(type) {
+	case *universerpc.AssetKey_AssetId:
+		assetID, err := tapsdk.ParseAssetID(v.AssetId)
+		if err != nil {
+			return nil, fmt.Errorf("invalid asset id: %w", err)
+		}
+		key.AssetID = assetID
+
+	case *universerpc.AssetKey_AssetIdStr:
+		assetID, err := tapsdk.ParseAssetIDHex(v.AssetIdStr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid asset id string: %w",
+				err)
+		}
+		key.AssetID = assetID
+	}
+
 	return key, nil
 }
 
@@ -975,6 +1003,11 @@ func marshalUniverseKey(
 				ScriptKeyBytes: key.LeafKey.ScriptKey[:],
 			},
 		},
+	}
+	if !key.LeafKey.AssetID.IsZero() {
+		rpcKey.LeafKey.Asset = &universerpc.AssetKey_AssetId{
+			AssetId: key.LeafKey.AssetID[:],
+		}
 	}
 
 	return rpcKey, nil

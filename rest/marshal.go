@@ -1825,9 +1825,23 @@ func unmarshalAssetLeafKey(
 		return nil, fmt.Errorf("invalid script_key: %w", err)
 	}
 
+	var assetID tapsdk.AssetID
+	rawAssetID := firstNonEmpty(k.AssetIDStr, k.AssetID)
+	if rawAssetID != "" {
+		assetIDBytes, err := parseHexBytes(rawAssetID)
+		if err != nil {
+			return nil, fmt.Errorf("invalid asset_id: %w", err)
+		}
+		assetID, err = tapsdk.ParseAssetID(assetIDBytes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid asset_id: %w", err)
+		}
+	}
+
 	return &tapsdk.AssetLeafKey{
 		Outpoint:  outpoint,
 		ScriptKey: scriptKey,
+		AssetID:   assetID,
 	}, nil
 }
 

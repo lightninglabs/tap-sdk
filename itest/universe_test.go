@@ -142,6 +142,18 @@ func TestUniverseProtocolReadSurface(t *testing.T) {
 		require.NotEmpty(t, assetStats)
 		require.Truef(t, hasStatsForRef(assetStats, minted.Ref),
 			"missing stats for %s in %+v", minted.Ref, assetStats)
+
+		t.Run("tree_version_and_leaf_asset_id", func(t *testing.T) {
+			skipBelowTapdVersion(t, ctx, h.AliceClient, 0, 8, 99)
+
+			info, err := h.AliceClient.Info(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint32(1), info.TreeVersion)
+			require.Equal(
+				t, minted.Asset.Genesis.IssuanceID,
+				keys[0].AssetID,
+			)
+		})
 	})
 }
 

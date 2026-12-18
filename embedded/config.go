@@ -306,6 +306,11 @@ type Config struct {
 	// of the network; regtest and simnet have none.
 	ProofActivationHeight uint32
 
+	// SplitTreeActivationHeight is the block height from which split
+	// commitment trees must use BranchV1 branches. Zero selects the height
+	// of the network; regtest and simnet have none.
+	SplitTreeActivationHeight uint32
+
 	// RPCTimeout bounds a single call. Zero selects 30 seconds.
 	RPCTimeout time.Duration
 

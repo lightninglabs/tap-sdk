@@ -81,14 +81,18 @@ type QueryRootResponse struct {
 	TransferRoot *UniverseRoot
 }
 
-// AssetLeafKey is a key in the universe tree, combining an outpoint and
-// script key.
+// AssetLeafKey is a key in the universe tree, combining an outpoint, script
+// key, and optional asset ID.
 type AssetLeafKey struct {
 	// Outpoint identifies the on-chain anchor point.
 	Outpoint Outpoint
 
 	// ScriptKey is the asset script key.
 	ScriptKey PubKey
+
+	// AssetID is the optional 32-byte issuance ID disambiguating leaves of
+	// the same group that share an outpoint and script key.
+	AssetID AssetID
 }
 
 // AssetLeafKeysRequest filters asset leaf key queries.
@@ -454,4 +458,7 @@ type FederationSyncConfig struct {
 type UniverseInfo struct {
 	// RuntimeID is a per-restart pseudo-random identifier.
 	RuntimeID int64
+
+	// TreeVersion is the universe tree version the server serves.
+	TreeVersion uint32
 }

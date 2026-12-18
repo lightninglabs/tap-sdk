@@ -5,6 +5,29 @@ settles around Taproot Assets v0.8 and the planned multi-language model.
 
 ## [Unreleased]
 
+### Added
+
+- `embedded.Config.SplitTreeActivationHeight` to configure the block height
+  from which split commitment trees must use `BranchV1` branches (defaulting to
+  the network height).
+- `AssetLeafKey.AssetID` and `UniverseInfo.TreeVersion` for universe tree
+  version 1 support across gRPC, REST, and the embedded courier.
+
+### Changed
+
+- Align `main` with `taproot-assets` v0.9 (`BranchV1` split commitment trees
+  and universe tree version 1), targeting `tapd` v0.9.0 paired with `lnd`
+  v0.22.0-beta (not `lnd` v0.21.x).
+- Bump Go to 1.27.5 and update `taproot-assets` and `taprpc` to `main`
+  (`dd8479bc`).
+- Require `BranchV1` split commitment trees on unconfirmed custom-anchor
+  `ProofPath` transitions while preserving historical confirmed co-input bases.
+- Return `codes.InvalidArgument` from embedded `PublishAndLogTransfer` when
+  anchor transaction fee calculation rejects an invalid PSBT.
+- Bump the pinned regtest `tapd` image to v0.8.9 with
+  `splittreeactivationheight=1` enabled until `tapd` v0.9.0 and `lnd`
+  v0.22.0-beta are released.
+
 ## [0.3.0] - 2026-10-07
 
 ### Changed

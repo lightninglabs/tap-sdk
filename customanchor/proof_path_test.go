@@ -21,10 +21,12 @@ import (
 	"github.com/lightninglabs/taproot-assets/address"
 	"github.com/lightninglabs/taproot-assets/asset"
 	"github.com/lightninglabs/taproot-assets/commitment"
+	"github.com/lightninglabs/taproot-assets/mssmt"
 	"github.com/lightninglabs/taproot-assets/proof"
 	"github.com/lightninglabs/taproot-assets/tappsbt"
 	"github.com/lightninglabs/taproot-assets/tapscript"
 	"github.com/lightninglabs/taproot-assets/tapsend"
+	"github.com/lightninglabs/taproot-assets/vm"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/stretchr/testify/require"
 )
@@ -162,6 +164,32 @@ func TestAssetProofPathSpendsHistoricalV0Base(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
+}
+
+// TestAssetProofPathRejectsBranchV0Split verifies that unconfirmed split
+// transitions must carry BranchV1 split commitment trees.
+func TestAssetProofPathRejectsBranchV0Split(t *testing.T) {
+	t.Parallel()
+
+	fixture := newAssetProofPathFixture(t)
+	v0Split := newAssetProofPathVersionedSplitTransition(
+		t, fixture.baseProof, testPrivateKey(t, 1), mssmt.BranchV0,
+	)
+	raw, err := v0Split.Bytes()
+	require.NoError(t, err)
+
+	path := &ProofPath{
+		ConfirmedBaseProof: fixture.baseProofFile,
+		Steps: []ProofPathStep{{
+			TransitionProof: raw,
+		}},
+	}
+	_, err = path.Verify(context.Background(), &testConfirmedProofVerifier{
+		result: &ConfirmedProofVerification{
+			AnchorAssetInventoryComplete: true,
+		},
+	})
+	require.ErrorContains(t, err, "split tree")
 }
 
 // TestAssetProofPathRoundTripAndVerify exercises the persistence boundary and
@@ -1179,6 +1207,17 @@ func newAssetProofPathSplitTransition(t *testing.T, previous *proof.Proof,
 
 	t.Helper()
 
+	return newAssetProofPathVersionedSplitTransition(
+		t, previous, spendKey, mssmt.BranchV1,
+	)
+}
+
+func newAssetProofPathVersionedSplitTransition(t *testing.T,
+	previous *proof.Proof, spendKey *btcec.PrivateKey,
+	branchVersion mssmt.BranchVersion) *proof.Proof {
+
+	t.Helper()
+
 	rootKey := testPrivateKey(t, 4)
 	selectedKey := testPrivateKey(t, 5)
 	rootLocator := &commitment.SplitLocator{
@@ -1195,8 +1234,9 @@ func newAssetProofPathSplitTransition(t *testing.T, previous *proof.Proof,
 		Amount:       40,
 		AssetVersion: asset.V1,
 	}
-	splitCommitment, err := commitment.NewSplitCommitment(
-		context.Background(), []commitment.SplitCommitmentInput{{
+	splitCommitment, err := commitment.NewVersionedSplitCommitment(
+		context.Background(), branchVersion,
+		[]commitment.SplitCommitmentInput{{
 			Asset:    &previous.Asset,
 			OutPoint: previous.OutPoint(),
 		}}, rootLocator, selectedLocator,
@@ -1772,6 +1812,7 @@ func TestVerifyAnchorProofPathsSharedAnchor(t *testing.T) {
 
 	require.NoError(t, tapsend.ValidateAnchoredPackets(
 		sharedPkt, []*tappsbt.VPacket{vPkt1, vPkt2}, nil,
+		vm.SplitTreeVersions(true),
 	))
 	require.NoError(t, tapsend.CommitPackets(
 		sharedPkt, []*tappsbt.VPacket{vPkt1, vPkt2},

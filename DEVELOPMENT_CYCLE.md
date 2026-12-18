@@ -4,11 +4,11 @@
 currently pre-v1. Until `v1.0.0`, public APIs may change while the SDK settles
 around Taproot Assets v0.8 and the planned multi-language model.
 
-The v0.3.x release line targets:
+`main` (upcoming `v0.4.0`) targets:
 
-- tapd / Taproot Assets v0.8.5 or newer
-- lnd v0.21.4-beta
-- Go 1.27.3+
+- tapd / Taproot Assets v0.9.0
+- lnd v0.22.0-beta (not v0.21.x)
+- Go 1.27.5+
 
 The first public tag was `v0.1.0`, not `v1.0.0`. The SDK is still missing some
 planned workflows and has not yet had broad external developer testing, so

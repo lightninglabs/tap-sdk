@@ -18,6 +18,7 @@ import (
 	"github.com/lightninglabs/taproot-assets/asset"
 	"github.com/lightninglabs/taproot-assets/commitment"
 	"github.com/lightninglabs/taproot-assets/proof"
+	"github.com/lightninglabs/taproot-assets/vm"
 )
 
 const (
@@ -1052,6 +1053,7 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 			GroupVerifier: assetProofPathGroupVerifier(
 				previous.Asset.GroupKey,
 			),
+			ChainLookupGen: assetProofPathChainLookupGen{},
 		}
 
 		// Splice the declared co-inputs in for the merging step so
@@ -1074,6 +1076,14 @@ func (p *ProofPath) verifyChain(ctx context.Context,
 		if err != nil {
 			return nil, fmt.Errorf(
 				"verify unconfirmed step %d: %w", i, err,
+			)
+		}
+		if err := verifyAssetProofPathSplitTreeV1(
+			transition,
+		); err != nil {
+			return nil, fmt.Errorf(
+				"verify unconfirmed step %d split tree: %w",
+				i, err,
 			)
 		}
 		finalProof = transition
@@ -1128,6 +1138,49 @@ func (p *ProofPath) syntheticProofFile() (*proof.File, error) {
 	}
 
 	return file, nil
+}
+
+// verifyAssetProofPathSplitTreeV1 requires every unconfirmed split transition
+// to carry a BranchV1 split commitment tree, both for its split leaf and for
+// its root locator leaf. Checking it here rather than forcing
+// SplitTreeActivationHeight=1 on VerifierCtx keeps historical confirmed
+// co-input bases verified under the confirmed-proof policy.
+func verifyAssetProofPathSplitTreeV1(transition *proof.Proof) error {
+	v1Only := vm.SplitTreeVersions(true)
+	rootAsset := &transition.Asset
+	rootOutputIndex := transition.InclusionProof.OutputIndex
+
+	if transition.Asset.HasSplitCommitmentWitness() {
+		rootAsset = &transition.Asset.PrevWitnesses[0].
+			SplitCommitment.RootAsset
+		if transition.SplitRootProof == nil {
+			return proof.ErrMissingSplitRootProof
+		}
+		rootOutputIndex = transition.SplitRootProof.OutputIndex
+
+		splitAsset := &commitment.SplitAsset{
+			Asset:       transition.Asset,
+			OutputIndex: transition.InclusionProof.OutputIndex,
+		}
+		err := vm.VerifySplitCommitmentProof(
+			v1Only, rootAsset, splitAsset,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	if rootAsset.SplitCommitmentRoot == nil ||
+		transition.RootLocatorProof == nil {
+
+		return nil
+	}
+
+	locatorAsset := proof.RootLocatorSplitAsset(
+		rootAsset, *transition.RootLocatorProof, rootOutputIndex,
+	)
+
+	return vm.VerifySplitCommitmentProof(v1Only, rootAsset, locatorAsset)
 }
 
 // verifyAssetProofPathIdentity enforces the immutable asset parameters that

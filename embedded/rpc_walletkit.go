@@ -455,9 +455,14 @@ func (e *engine) validateInputAssets(ctx context.Context, btcPkt *psbt.Packet,
 		}
 	}
 
+	versions, err := e.splitTreeVersions(ctx)
+	if err != nil {
+		return err
+	}
+
 	// The engine stores no un-spendable assets, so the packets must carry
 	// every asset of the anchors they spend.
-	return tapsend.ValidateAnchoredPackets(btcPkt, vPackets, nil)
+	return tapsend.ValidateAnchoredPackets(btcPkt, vPackets, nil, versions)
 }
 
 // PublishAndLogTransfer records a committed transfer, signs the anchor inputs
@@ -518,8 +523,9 @@ func (s *walletKitServer) PublishAndLogTransfer(ctx context.Context,
 
 	chainFees, err := pkt.GetTxFee()
 	if err != nil {
-		return nil, fmt.Errorf("error calculating transaction fees: %w",
-			err)
+		return nil, invalidTransfer(fmt.Errorf(
+			"error calculating transaction fees: %w", err,
+		))
 	}
 	finalTx, err := psbt.Extract(pkt)
 	if err != nil {

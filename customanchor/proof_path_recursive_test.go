@@ -14,6 +14,7 @@ import (
 	tapsdk "github.com/lightninglabs/tap-sdk"
 	"github.com/lightninglabs/taproot-assets/asset"
 	"github.com/lightninglabs/taproot-assets/commitment"
+	"github.com/lightninglabs/taproot-assets/mssmt"
 	"github.com/lightninglabs/taproot-assets/proof"
 	"github.com/lightninglabs/taproot-assets/tapscript"
 	"github.com/stretchr/testify/require"
@@ -437,9 +438,9 @@ func newAssetProofPathMergeSplitTransition(t *testing.T,
 		}
 		sourceIndex[source.OutPoint()] = i
 	}
-	splitCommitment, err := commitment.NewSplitCommitment(
-		context.Background(), splitInputs, changeLocator,
-		recipientLocator,
+	splitCommitment, err := commitment.NewVersionedSplitCommitment(
+		context.Background(), mssmt.BranchV1, splitInputs,
+		changeLocator, recipientLocator,
 	)
 	require.NoError(t, err)
 
