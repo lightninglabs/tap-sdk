@@ -1,32 +1,52 @@
 # Changelog
 
 `tap-sdk` is pre-v1. Until `v1.0.0`, public APIs may change while the SDK
-settles around Taproot Assets v0.8 and the planned multi-language model.
+settles around Taproot Assets v0.9 and the planned multi-language model.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 ### Added
 
-- `embedded.Config.SplitTreeActivationHeight` to configure the block height
-  from which split commitment trees must use `BranchV1` branches (defaulting to
-  the network height).
+- Embedded in-process engine (`embedded` package, including `js/wasm` support)
+  with pluggable store, key ring, signer, chain, address, and gRPC proof
+  courier (`embedded/courier`) ports: supports V2 address creation, receive
+  tracking through chain re-orgs, `SendAsset` via a host wallet, composed V2
+  addresses, `SIGHASH_NONE` signing, and `InputProofFiles` on publish.
+- `embedded.Config.ProofActivationHeight` and
+  `embedded.Config.SplitTreeActivationHeight` to configure the proof and
+  `BranchV1` split-tree activation heights (defaulting to each network's
+  height).
+- `customanchor` package extracted from the root package, with backend-signed
+  anchor input plans (`PublishAndLogTransferRequest.SignAnchorInputs`),
+  caller-supplied `InputProofFiles` on publish, V2 address outputs,
+  `SIGHASH_NONE` isolated inputs, shared-outpoint co-inputs, and multi-leaf
+  anchor inventory verification.
+- Caller-funded anchors and passive PSBT signing on `TxBuilder`, and
+  `AssetVersion` selection on interactive transfer outputs.
+- `grpc.NewClientFromConn` for reusing an existing gRPC connection.
 - `AssetLeafKey.AssetID` and `UniverseInfo.TreeVersion` for universe tree
   version 1 support across gRPC, REST, and the embedded courier.
+- `DecimalDisplay`, `BlockTime`, anchor outpoints, and transfer-output
+  ownership flags on SDK asset/transfer records.
 
 ### Changed
 
-- Align `main` with `taproot-assets` v0.9 (`BranchV1` split commitment trees
-  and universe tree version 1), targeting `tapd` v0.9.0 paired with `lnd`
-  v0.22.0-beta (not `lnd` v0.21.x).
-- Bump Go to 1.27.5 and update `taproot-assets` and `taprpc` to `main`
-  (`dd8479bc`).
-- Require `BranchV1` split commitment trees on unconfirmed custom-anchor
-  `ProofPath` transitions while preserving historical confirmed co-input bases.
+- Require `tapd` v0.9.0 or newer paired with `lnd` v0.22.0-beta (not
+  `lnd` v0.21.x), and require Go 1.27.5 or newer.
+- Update dependencies to `taproot-assets` v0.9.0, `taprpc` v1.4.0,
+  `lnd` v0.22.0-beta, `btcd` v0.28.0, and `protobuf-go-hex-display`
+  v1.36.11-hex-display.
+- Emit and require `BranchV1` split commitment trees on new splits and
+  unconfirmed custom-anchor `ProofPath` transitions while preserving
+  historical confirmed co-input bases.
+- Send `tree_version=1` on universe `AssetLeafKeys` requests across gRPC and
+  REST.
 - Return `codes.InvalidArgument` from embedded `PublishAndLogTransfer` when
   anchor transaction fee calculation rejects an invalid PSBT.
-- Bump the pinned regtest `tapd` image to v0.8.9 with
-  `splittreeactivationheight=1` enabled until `tapd` v0.9.0 and `lnd`
-  v0.22.0-beta are released.
+- Integration tests use `tapd` v0.9.0 and `lnd` v0.22.0-beta, with both
+  `proofactivationheight=1` and `splittreeactivationheight=1` enabled.
 
 ## [0.3.0] - 2026-10-07
 
@@ -86,7 +106,8 @@ tapd v0.8.0 or newer.
 `v0.1.0` is intentionally pre-v1 because the SDK is still missing some planned
 workflows and has not yet been broadly tested by external developers.
 
-[Unreleased]: https://github.com/lightninglabs/tap-sdk/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/lightninglabs/tap-sdk/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/lightninglabs/tap-sdk/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lightninglabs/tap-sdk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/lightninglabs/tap-sdk/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/lightninglabs/tap-sdk/releases/tag/v0.1.0

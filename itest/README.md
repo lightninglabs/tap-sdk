@@ -38,9 +38,8 @@ make itest-down-main
 
 ## Version Targets
 
-The pinned compose stack currently uses tapd v0.8.9 and lnd v0.21.4-beta until
-tapd v0.9.0 and lnd v0.22.0-beta are publicly released (tapd v0.9.0 is paired
-with lnd v0.22.0-beta, not v0.21.x). Both tapd nodes set
+The pinned compose stack uses tapd v0.9.0 and lnd v0.22.0-beta (tapd v0.9.0
+requires lnd v0.22.0-beta, not v0.21.x). Both tapd nodes set
 `proofactivationheight=1` and `splittreeactivationheight=1` so the suite
 exercises both activation rules even on regtest. Image pins are in
 [`docker-compose.yml`](docker-compose.yml). The local override

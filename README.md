@@ -33,14 +33,15 @@ portable to TypeScript, Rust, Python, Kotlin, and Swift bindings over time.
 ## Install
 
 ```bash
-go get github.com/lightninglabs/tap-sdk@v0.3.0
+go get github.com/lightninglabs/tap-sdk@v0.4.0
 ```
 
-Add the protobuf replacement required by the LND and tapd RPC packages to
+Add the module replacements required by the LND and tapd dependencies to
 your application module (Go does not inherit dependency replacements):
 
 ```bash
-go mod edit -replace=google.golang.org/protobuf=github.com/lightninglabs/protobuf-go-hex-display@v1.34.2-hex-display
+go mod edit -replace=google.golang.org/protobuf=github.com/lightninglabs/protobuf-go-hex-display@v1.36.11-hex-display
+go mod edit -replace=github.com/golang-migrate/migrate/v4=github.com/lightninglabs/migrate/v4@v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789
 go mod tidy
 ```
 
@@ -48,14 +49,13 @@ go mod tidy
 
 | tap-sdk | tapd / Taproot Assets | lnd | Go |
 |---------|------------------------|-----|----|
-| `main` (unreleased) | v0.9.0 | v0.22.0-beta | 1.27.5+ |
+| `v0.4.x`, `main` | v0.9.0 or newer | v0.22.0-beta | 1.27.5+ |
 | `v0.3.x` | v0.8.5 or newer | v0.21.4-beta | 1.27.3+ |
 | `v0.2.x` | v0.8.3 | v0.21.3-beta | 1.26.0+ |
 | `v0.1.x` | v0.8.0 or newer | v0.21.0-beta or newer | 1.25.10+ |
 
-`main` targets `tapd` v0.9.0 paired with `lnd` v0.22.0-beta (not v0.21.x). The
-v0.3.x line requires `tapd` v0.8.5 or newer. See
-[Compatibility](docs/compatibility.md) for upgrade details.
+The v0.4.x line requires `tapd` v0.9.0 or newer paired with `lnd` v0.22.0-beta
+(not v0.21.x). See [Compatibility](docs/compatibility.md) for upgrade details.
 
 The SDK remains pre-v1; public APIs may change between minor releases.
 
