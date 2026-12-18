@@ -307,6 +307,9 @@ func TestQueryProof(t *testing.T) {
 			ScriptKey: &unirpc.AssetKey_ScriptKeyBytes{
 				ScriptKeyBytes: key.ScriptKey[:],
 			},
+			Asset: &unirpc.AssetKey_AssetId{
+				AssetId: key.AssetID[:],
+			},
 		}
 	)
 	groupLeaf := key

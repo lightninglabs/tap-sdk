@@ -10,6 +10,9 @@ import (
 	"github.com/lightninglabs/tap-sdk/macaroon"
 )
 
+// universeTreeVersion is the universe tree version required by tapd v0.9+.
+const universeTreeVersion uint32 = 1
+
 // universeClient implements tapsdk.UniverseClient over REST.
 type universeClient struct {
 	transport *transport
@@ -28,7 +31,7 @@ type jsonUniverseProof struct {
 // jsonUniverseKey is the JSON shape of universerpc.UniverseKey.
 type jsonUniverseKey struct {
 	ID      *jsonUniverseID `json:"id"`
-	LeafKey *jsonAssetKey   `json:"leaf_key"`
+	LeafKey *jsonAssetKey   `json:"leaf_key,omitempty"`
 }
 
 // jsonUniverseID is the JSON shape of universerpc.ID.
@@ -161,6 +164,9 @@ func (u *universeClient) InsertProof(ctx context.Context,
 		assetPathKind, assetPathValue, hashStr, index, scriptKeyStr,
 	)
 
+	// Omit leaf_key.asset_id_str from the JSON body: tapd derives the
+	// asset ID from the proof itself on insert, and older grpc-gateway
+	// servers reject unknown JSON fields.
 	body := &jsonUniverseProof{
 		Key: &jsonUniverseKey{
 			ID: &jsonUniverseID{
@@ -396,8 +402,9 @@ func (u *universeClient) AssetLeafKeys(ctx context.Context,
 		pathKind, pathValue,
 	)
 
-	params := "?id.proof_type=" + marshalProofType(
-		req.ID.ProofType,
+	params := fmt.Sprintf(
+		"?id.proof_type=%s&tree_version=%d",
+		marshalProofType(req.ID.ProofType), universeTreeVersion,
 	)
 
 	if req.Offset != 0 {
@@ -509,6 +516,10 @@ func (u *universeClient) QueryProof(ctx context.Context,
 		basePath, hashStr, index, scriptKeyStr,
 		marshalProofType(key.ID.ProofType),
 	)
+	if !key.LeafKey.AssetID.IsZero() {
+		path += "&leaf_key.asset_id_str=" +
+			hex.EncodeToString(key.LeafKey.AssetID[:])
+	}
 
 	var resp jsonQueryProofResponse
 	err = u.transport.doGet(
@@ -897,7 +908,8 @@ func (u *universeClient) Info(
 	}
 
 	return &tapsdk.UniverseInfo{
-		RuntimeID: runtimeID,
+		RuntimeID:   runtimeID,
+		TreeVersion: resp.TreeVersion,
 	}, nil
 }
 

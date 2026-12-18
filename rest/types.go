@@ -653,12 +653,14 @@ type jsonAssetLeafKeysResponse struct {
 
 // jsonAssetKey is the JSON shape of universerpc.AssetKey.
 type jsonAssetKey struct {
-	Outpoint       *jsonOutpoint `json:"outpoint"`
-	Op             *jsonOutpoint `json:"op"`
-	OpStr          string        `json:"op_str"`
-	ScriptKey      string        `json:"script_key"`
-	ScriptKeyBytes string        `json:"script_key_bytes"`
-	ScriptKeyStr   string        `json:"script_key_str"`
+	Outpoint       *jsonOutpoint `json:"outpoint,omitempty"`
+	Op             *jsonOutpoint `json:"op,omitempty"`
+	OpStr          string        `json:"op_str,omitempty"`
+	ScriptKey      string        `json:"script_key,omitempty"`
+	ScriptKeyBytes string        `json:"script_key_bytes,omitempty"`
+	ScriptKeyStr   string        `json:"script_key_str,omitempty"`
+	AssetID        string        `json:"asset_id,omitempty"`
+	AssetIDStr     string        `json:"asset_id_str,omitempty"`
 }
 
 // jsonOutpoint is the JSON shape of taprpc.Outpoint.
@@ -821,7 +823,8 @@ type jsonQueryFederationSyncConfigResponse struct {
 // jsonInfoResponse is the JSON shape of
 // universerpc.InfoResponse.
 type jsonInfoResponse struct {
-	RuntimeID string `json:"runtime_id"`
+	RuntimeID   string `json:"runtime_id"`
+	TreeVersion uint32 `json:"tree_version"`
 }
 
 // jsonSyncUniverseRequest is the JSON body for SyncUniverse.
