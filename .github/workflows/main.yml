@@ -20,7 +20,7 @@ env:
   # work here.
   GOPATH: /home/runner/work/go
 
-  GO_VERSION: '1.27.3'
+  GO_VERSION: '1.27.5'
 
 jobs:
   # Run the lint suite for static analysis coverage.

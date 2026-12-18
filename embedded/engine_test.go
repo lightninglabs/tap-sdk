@@ -712,47 +712,65 @@ func TestTransferSpendsChange(t *testing.T) {
 	require.EqualValues(t, 400, verified.DecodedProof.Amount)
 }
 
-// TestActivationHeight maps each network to its proof activation height.
+// TestActivationHeight maps each network to its proof and split tree
+// activation heights.
 func TestActivationHeight(t *testing.T) {
 	t.Parallel()
 
 	none := lfn.None[uint32]()
 	tests := []struct {
-		network  tapsdk.Network
-		override uint32
-		want     lfn.Option[uint32]
+		network       tapsdk.Network
+		override      uint32
+		wantProof     lfn.Option[uint32]
+		wantSplitTree lfn.Option[uint32]
 	}{
 		{
 			tapsdk.NetworkMainnet, 0,
 			lfn.Some(proof.MainNetActivationHeight),
+			lfn.Some(proof.MainNetSplitTreeActivationHeight),
 		},
 		{
 			tapsdk.NetworkSignet, 0,
 			lfn.Some(proof.SigNetActivationHeight),
+			lfn.Some(proof.SigNetSplitTreeActivationHeight),
 		},
 		{
 			tapsdk.NetworkTestnet, 0,
 			lfn.Some(proof.TestNet3ActivationHeight),
+			lfn.Some(proof.TestNet3SplitTreeActivationHeight),
 		},
 		{
 			tapsdk.NetworkTestnet4, 0,
 			lfn.Some(proof.TestNet4ActivationHeight),
+			lfn.Some(proof.TestNet4SplitTreeActivationHeight),
 		},
-		{tapsdk.NetworkRegtest, 0, none},
-		{tapsdk.NetworkSimnet, 0, none},
-		{tapsdk.NetworkRegtest, 5, lfn.Some[uint32](5)},
-		{tapsdk.NetworkMainnet, 5, lfn.Some[uint32](5)},
+		{tapsdk.NetworkRegtest, 0, none, none},
+		{tapsdk.NetworkSimnet, 0, none, none},
+		{
+			tapsdk.NetworkRegtest, 5,
+			lfn.Some[uint32](5), lfn.Some[uint32](5),
+		},
+		{
+			tapsdk.NetworkMainnet, 5,
+			lfn.Some[uint32](5), lfn.Some[uint32](5),
+		},
 	}
 	for _, test := range tests {
 		e, err := newEngine(&Config{
-			Network:               test.network,
-			ProofActivationHeight: test.override,
+			Network:                   test.network,
+			ProofActivationHeight:     test.override,
+			SplitTreeActivationHeight: test.override,
 		})
 		require.NoError(t, err)
-		require.Equal(t, test.want, e.activationHeight)
+		require.Equal(t, test.wantProof, e.activationHeight)
 		require.Equal(
-			t, test.want,
-			e.verifierCtx(t.Context()).ActivationHeight,
+			t, test.wantSplitTree, e.splitTreeActivationHeight,
+		)
+
+		vCtx := e.verifierCtx(t.Context())
+		require.Equal(t, test.wantProof, vCtx.ActivationHeight)
+		require.Equal(
+			t, test.wantSplitTree, vCtx.SplitTreeActivationHeight,
 		)
 	}
 }

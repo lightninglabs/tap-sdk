@@ -455,9 +455,14 @@ func (e *engine) validateInputAssets(ctx context.Context, btcPkt *psbt.Packet,
 		}
 	}
 
+	versions, err := e.splitTreeVersions(ctx)
+	if err != nil {
+		return err
+	}
+
 	// The engine stores no un-spendable assets, so the packets must carry
 	// every asset of the anchors they spend.
-	return tapsend.ValidateAnchoredPackets(btcPkt, vPackets, nil)
+	return tapsend.ValidateAnchoredPackets(btcPkt, vPackets, nil, versions)
 }
 
 // PublishAndLogTransfer records a committed transfer, signs the anchor inputs

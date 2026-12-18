@@ -12,7 +12,9 @@ import (
 	tapsdk "github.com/lightninglabs/tap-sdk"
 	"github.com/lightninglabs/taproot-assets/address"
 	"github.com/lightninglabs/taproot-assets/asset"
+	"github.com/lightninglabs/taproot-assets/mssmt"
 	"github.com/lightninglabs/taproot-assets/proof"
+	"github.com/lightninglabs/taproot-assets/vm"
 	lfn "github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/keychain"
 )
@@ -28,6 +30,10 @@ type engine struct {
 	// activationHeight is the height from which proofs must meet the
 	// transition proof activation rules.
 	activationHeight lfn.Option[uint32]
+
+	// splitTreeActivationHeight is the height from which split commitment
+	// trees must use BranchV1 branches.
+	splitTreeActivationHeight lfn.Option[uint32]
 
 	store  Store
 	keys   KeyRing
@@ -82,23 +88,29 @@ func newEngine(cfg *Config) (*engine, error) {
 		activationHeight = lfn.Some(cfg.ProofActivationHeight)
 	}
 
+	splitTreeHeight := proof.NetworkSplitTreeActivationHeight(params.Name)
+	if cfg.SplitTreeActivationHeight != 0 {
+		splitTreeHeight = lfn.Some(cfg.SplitTreeActivationHeight)
+	}
+
 	logger := cfg.Logger
 	if logger == nil {
 		logger = nopLogger{}
 	}
 
 	e := &engine{
-		params:           params,
-		activationHeight: activationHeight,
-		store:            cfg.Store,
-		keys:             cfg.KeyRing,
-		signer:           cfg.Signer,
-		chain:            cfg.Chain,
-		log:              logger,
-		groupKeys:        make(map[asset.SerializedKey]struct{}),
-		staged:           make(map[ProofLocator][]byte),
-		tracking:         make(map[chainhash.Hash]context.CancelFunc),
-		quit:             make(chan struct{}),
+		params:                    params,
+		activationHeight:          activationHeight,
+		splitTreeActivationHeight: splitTreeHeight,
+		store:                     cfg.Store,
+		keys:                      cfg.KeyRing,
+		signer:                    cfg.Signer,
+		chain:                     cfg.Chain,
+		log:                       logger,
+		groupKeys:                 make(map[asset.SerializedKey]struct{}),
+		staged:                    make(map[ProofLocator][]byte),
+		tracking:                  make(map[chainhash.Hash]context.CancelFunc),
+		quit:                      make(chan struct{}),
 	}
 	for _, groupKey := range cfg.GroupKeys {
 		e.groupKeys[asset.SerializedKey(groupKey)] = struct{}{}
@@ -352,9 +364,30 @@ func (e *engine) verifierCtx(ctx context.Context) proof.VerifierCtx {
 		GroupVerifier: func(groupKey *btcec.PublicKey) error {
 			return e.verifyGroupKey(ctx, groupKey)
 		},
-		ChainLookupGen:   &chainLookupGen{chain: e.chain},
-		ActivationHeight: e.activationHeight,
+		ChainLookupGen:            &chainLookupGen{chain: e.chain},
+		ActivationHeight:          e.activationHeight,
+		SplitTreeActivationHeight: e.splitTreeActivationHeight,
 	}
+}
+
+// splitTreeVersions returns the split commitment tree branch versions
+// permitted for a transfer mined in the next block above the chain tip.
+func (e *engine) splitTreeVersions(
+	ctx context.Context) ([]mssmt.BranchVersion, error) {
+
+	if e.splitTreeActivationHeight.IsNone() {
+		return vm.SplitTreeVersions(false), nil
+	}
+
+	tip, _, err := e.chain.BestBlock(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("fetch best block: %w", err)
+	}
+
+	activation := e.splitTreeActivationHeight.UnwrapOr(0)
+	v1Required := uint64(tip)+1 >= uint64(activation)
+
+	return vm.SplitTreeVersions(v1Required), nil
 }
 
 // IsLocalKey reports whether the wallet derived the key. It makes the engine
