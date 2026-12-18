@@ -6,7 +6,7 @@ and send them, inspect balances, export proofs, and query the universe.
 ## Prerequisites
 
 - Go 1.27.5+
-- `tapd` v0.9.0 with `lnd` v0.22.0-beta (for `main`; `v0.3.x` uses `tapd` v0.8.5+ with `lnd` v0.21.4-beta)
+- `tapd` v0.9.0 or newer paired with `lnd` v0.22.0-beta (not `lnd` v0.21.x)
 - TLS certificate and macaroon for the `tapd` node
 
 For local development, the integration-test stack in [itest](../itest) starts
@@ -15,7 +15,7 @@ bitcoind, lnd, and two tapd nodes in regtest.
 ## Install
 
 ```bash
-go get github.com/lightninglabs/tap-sdk@v0.3.0
+go get github.com/lightninglabs/tap-sdk@v0.4.0
 ```
 
 ## Connect

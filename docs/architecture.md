@@ -197,10 +197,10 @@ sentinel errors such as `ErrAssetUnknown`, `ErrInsufficientBalance`,
 
 ## Compatibility Boundary
 
-`main` targets `tapd` v0.9.0 paired with `lnd` v0.22.0-beta (not v0.21.x).
-Custom-anchor commitment construction and verification use V1 transition proofs
-and `BranchV1` split commitment trees; confirmed histories retain their
-original proof versions.
+The current SDK requires `tapd` v0.9.0 or newer paired with `lnd` v0.22.0-beta
+(not v0.21.x). Custom-anchor commitment construction and verification use V1
+transition proofs and `BranchV1` split commitment trees; confirmed histories
+retain their original proof versions.
 
 See [Compatibility](compatibility.md).
 
