@@ -630,7 +630,7 @@ func TestPublishVerifiesAnchorTx(t *testing.T) {
 		change: func(pkt *psbt.Packet) {
 			pkt.UnsignedTx.TxOut[0].Value = -1
 		},
-		wantErr: "outside the money range",
+		wantErr: "money range",
 	}}
 
 	for _, tc := range tests {

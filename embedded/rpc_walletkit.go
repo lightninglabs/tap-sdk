@@ -523,8 +523,9 @@ func (s *walletKitServer) PublishAndLogTransfer(ctx context.Context,
 
 	chainFees, err := pkt.GetTxFee()
 	if err != nil {
-		return nil, fmt.Errorf("error calculating transaction fees: %w",
-			err)
+		return nil, invalidTransfer(fmt.Errorf(
+			"error calculating transaction fees: %w", err,
+		))
 	}
 	finalTx, err := psbt.Extract(pkt)
 	if err != nil {
