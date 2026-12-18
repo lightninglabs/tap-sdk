@@ -72,13 +72,15 @@ func (h *TestHarness) NewEmbeddedNode(t testing.TB,
 		logger = &embeddedLog{}
 	)
 	client, err := embedded.NewClient(&embedded.Config{
-		Network:   tapsdk.NetworkRegtest,
-		Store:     store,
-		KeyRing:   embedded.NewLocalKeyRing(keys),
-		Signer:    embedded.NewKeyRingSigner(keys),
-		Chain:     chain,
-		GroupKeys: groupKeys,
-		Logger:    logger,
+		Network:                   tapsdk.NetworkRegtest,
+		Store:                     store,
+		KeyRing:                   embedded.NewLocalKeyRing(keys),
+		Signer:                    embedded.NewKeyRingSigner(keys),
+		Chain:                     chain,
+		GroupKeys:                 groupKeys,
+		ProofActivationHeight:     1,
+		SplitTreeActivationHeight: 1,
+		Logger:                    logger,
 		Receive: &embedded.ReceiveConfig{
 			Store:          store,
 			Keys:           embedded.NewKeyRingReceiveKeys(keys),

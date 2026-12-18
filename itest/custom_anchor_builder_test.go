@@ -44,6 +44,198 @@ func TestCustomAnchorBuilderEndToEnd(t *testing.T) {
 
 // TestCustomAnchorBuilderReceivedAsset exercises backend signing after a
 // transfer to a V2 address, whose unique script key requires a Taproot tweak.
+// TestCustomAnchorBuilderSplit exercises a caller-funded split transfer across
+// gRPC, REST, and the embedded engine so BranchV1 split commitment trees are
+// verified end to end under splittreeactivationheight=1.
+func TestCustomAnchorBuilderSplit(t *testing.T) {
+	runForCustomAnchorSenders(t, selectedTransports(t), func(t *testing.T,
+		ctx context.Context, h *TestHarness,
+		sender *customAnchorSender) {
+
+		const (
+			mintAmount   = uint64(1_000)
+			sendAmount   = uint64(400)
+			changeAmount = mintAmount - sendAmount
+		)
+
+		name := uniqueEventLabel(fmt.Sprintf(
+			"custom-anchor-split-%s", sender.name,
+		))
+		mintSpec := mintGroupedAssetSpec(name, mintAmount)
+		mintSpec.AssetVersion = tapsdk.AssetVersionV1
+		minted, err := h.MintAssetAndConfirm(t, ctx, mintSpec)
+		require.NoError(t, err)
+
+		inputKey, inputPoint := sender.hold(t, ctx, h, minted)
+		inputProof, err := sender.wallet.ExportProofFile(
+			ctx,
+			tapsdk.AssetRefFromAssetID(
+				minted.Asset.Genesis.IssuanceID,
+			),
+			inputKey, inputPoint,
+		)
+		require.NoError(t, err)
+
+		proofFile, err := proof.DecodeFile(inputProof.RawProofFile)
+		require.NoError(t, err)
+		lastProof, err := proofFile.LastProof()
+		require.NoError(t, err)
+
+		changeKeys, err := sender.wallet.DeriveKeys(ctx)
+		require.NoError(t, err)
+		receiverKeys, err := h.BobWallet.DeriveKeys(ctx)
+		require.NoError(t, err)
+
+		anchorPsbt, changeSat, sendSat := customAnchorSplitITestPSBT(
+			t, lastProof, changeKeys.InternalKey,
+			receiverKeys.InternalKey,
+		)
+		anchorSigner, err := tapsdk.ParseTaprootPubKey(
+			lastProof.InclusionProof.InternalKey.
+				SerializeCompressed(),
+		)
+		require.NoError(t, err)
+
+		request := &customanchor.Request{
+			Inputs: []customanchor.AssetInput{{
+				ID:        "mint-output",
+				AssetRef:  minted.Ref,
+				Amount:    mintAmount,
+				ProofFile: inputProof.RawProofFile,
+				Witness: customanchor.AssetWitnessPlan{
+					Mode: customanchor.
+						AssetWitnessBackendSigner,
+				},
+			}},
+			Outputs: []customanchor.AssetOutput{{
+				ID:                "change-output",
+				AssetRef:          minted.Ref,
+				Amount:            changeAmount,
+				AnchorOutputIndex: 0,
+				AnchorValueSat:    uint64(changeSat),
+				Script: customanchor.AssetScriptPlan{
+					Mode: customanchor.AssetScriptExternal,
+					External: &customanchor.
+						AssetExternalScriptPlan{
+						ScriptKey: changeKeys.ScriptKey,
+					},
+				},
+				Anchor: customanchor.OutputPlan{
+					InternalKey: changeKeys.InternalKey,
+				},
+			}, {
+				ID:                "bob-output",
+				AssetRef:          minted.Ref,
+				Amount:            sendAmount,
+				AnchorOutputIndex: 1,
+				AnchorValueSat:    uint64(sendSat),
+				Script: customanchor.AssetScriptPlan{
+					Mode: customanchor.AssetScriptExternal,
+					External: &customanchor.
+						AssetExternalScriptPlan{
+						ScriptKey: receiverKeys.
+							ScriptKey,
+					},
+				},
+				Anchor: customanchor.OutputPlan{
+					InternalKey: receiverKeys.InternalKey,
+				},
+			}},
+			AnchorPSBT: anchorPsbt,
+			Funding: customanchor.FundingPlan{
+				Mode: customanchor.FundingCallerFundedExact,
+				CallerFundedExact: &customanchor.
+					CallerFundedExact{},
+			},
+			PassiveAssets: customanchor.PassiveAssets{
+				Policy: customanchor.PassiveReject,
+			},
+			LossPolicy: customanchor.LossPolicy{
+				Mode: customanchor.LossReject,
+			},
+			SigningPlans: []customanchor.InputSigningPlan{{
+				InputIndex: 0,
+				KeyPath: &customanchor.KeyPathSigningPlan{
+					Signer: anchorSigner.XOnly(),
+				},
+			}},
+		}
+
+		plan, err := customanchor.NewTxBuilder(sender.wallet).Build(
+			ctx, request,
+		)
+		require.NoError(t, err)
+		verification := plan.Verification()
+		require.True(t, verification.Valid())
+
+		sealed, err := plan.Commit(ctx, customanchor.CommitOptions{
+			Publish: customanchor.PublishMetadata{Label: name},
+		})
+		require.NoError(t, err)
+		require.NoError(t, sealed.Validate())
+		require.Len(t, sealed.Outputs, 2)
+		require.Len(t, sealed.ProofUpdates, 2)
+
+		// Each output suffix must validate as a V1 unconfirmed path.
+		for _, update := range sealed.ProofUpdates {
+			path := &customanchor.ProofPath{
+				ConfirmedBaseProof: inputProof.RawProofFile,
+				Steps: []customanchor.ProofPathStep{{
+					TransitionProof: update.ProofBlob,
+				}},
+			}
+			require.NoError(t, path.Validate())
+		}
+
+		finalAnchorPsbt, err := sender.signAnchor(
+			ctx, sealed.AnchorPsbt,
+		)
+		require.NoError(t, err)
+		require.NoError(
+			t, sealed.VerifyFinalAnchorPSBT(finalAnchorPsbt),
+		)
+
+		_, err = customanchor.PublishTransfer(
+			ctx, sender.wallet, sealed, finalAnchorPsbt,
+		)
+		require.NoError(t, err)
+
+		h.MineBlocks(t, defaultMineBlocks)
+		h.WaitForSync(t, ctx, h.AliceClient, defaultSyncTimeout)
+		h.WaitForSync(t, ctx, h.BobClient, defaultSyncTimeout)
+
+		bobIdx := -1
+		for idx := range sealed.Outputs {
+			if sealed.Outputs[idx].ScriptKey ==
+				receiverKeys.ScriptKey.PubKey {
+
+				bobIdx = idx
+				break
+			}
+		}
+		require.NotEqual(t, -1, bobIdx)
+		bobOutput := sealed.Outputs[bobIdx]
+
+		completedProof := h.WaitForProofFile(
+			t, ctx, sender.wallet,
+			tapsdk.AssetRefFromAssetID(bobOutput.IssuanceID),
+			bobOutput.ScriptKey, &bobOutput.AnchorOutpoint,
+		)
+		h.EnableUniverseBootstrap(t, ctx)
+		registered, err := h.BobWallet.ImportProofFile(
+			ctx, completedProof,
+		)
+		require.NoError(t, err)
+		require.Equal(t, sendAmount, registered.Amount)
+
+		bobBalance := h.WaitForBalance(
+			t, ctx, h.BobWallet, minted.Ref, sendAmount,
+			balanceTimeoutFor(minted.Ref),
+		)
+		require.Equal(t, sendAmount, bobBalance)
+	})
+}
+
 func TestCustomAnchorBuilderReceivedAsset(t *testing.T) {
 	testCustomAnchorBuilderEndToEnd(t, true)
 }
@@ -822,6 +1014,49 @@ func customAnchorITestPSBT(t testing.TB, inputProof *proof.Proof,
 	require.NoError(t, packet.Serialize(&buffer))
 
 	return buffer.Bytes(), anchorValue
+}
+
+func customAnchorSplitITestPSBT(t testing.TB, inputProof *proof.Proof,
+	changeInternalKey, receiverInternalKey tapsdk.InternalKey) ([]byte,
+	int64, int64) {
+
+	t.Helper()
+
+	inputOutpoint := inputProof.OutPoint()
+	inputTxOut := inputProof.AnchorTx.TxOut[inputOutpoint.Index]
+	sendSat := int64(330)
+	changeSat := inputTxOut.Value - customAnchorITestFeeSat - sendSat
+	require.GreaterOrEqual(t, changeSat, int64(330))
+
+	p2trPlaceholder := func(key tapsdk.InternalKey) []byte {
+		pub, err := btcec.ParsePubKey(key.PubKey[:])
+		require.NoError(t, err)
+		outKey := txscript.ComputeTaprootKeyNoScript(pub)
+		script, err := txscript.PayToTaprootScript(outKey)
+		require.NoError(t, err)
+		return script
+	}
+
+	anchorTx := wire.NewMsgTx(customAnchorITestVersion)
+	anchorTx.LockTime = 21
+	anchorTx.AddTxIn(wire.NewTxIn(&inputOutpoint, nil, nil))
+	anchorTx.TxIn[0].Sequence = customAnchorITestSequence
+	anchorTx.AddTxOut(&wire.TxOut{
+		Value:    changeSat,
+		PkScript: p2trPlaceholder(changeInternalKey),
+	})
+	anchorTx.AddTxOut(&wire.TxOut{
+		Value:    sendSat,
+		PkScript: p2trPlaceholder(receiverInternalKey),
+	})
+
+	packet, err := psbt.NewFromUnsignedTx(anchorTx)
+	require.NoError(t, err)
+
+	var buffer bytes.Buffer
+	require.NoError(t, packet.Serialize(&buffer))
+
+	return buffer.Bytes(), changeSat, sendSat
 }
 
 func customAnchorP2AITestPSBT(t testing.TB, inputProof *proof.Proof,
